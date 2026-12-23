@@ -5,11 +5,13 @@
 **/__pycache__/
 *.pyc
 thingking/memory_data/
+thingking/memory_data.reset-pending/
 thingking/models/
 deploy/napcat/data/
 deploy/napcat/qrcode.png
 deploy/napcat/.env
 .env
+mcp.servers.json
 .git/
 node_modules/
 static/
@@ -19,6 +21,8 @@ singing/work/
 *.log
 server/realtime_screen_context.json
 server/realtime_screen_flush.signal
+server/realtime_screen_observation.json
+docs/tests/
 presence_state.json
 *.zip
 *.dmg

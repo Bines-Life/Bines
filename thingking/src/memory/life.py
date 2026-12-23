@@ -29,6 +29,13 @@ _SCHEMA = (
     )""",
     "CREATE INDEX IF NOT EXISTS idx_life_events_time ON life_events(ts, source_ref)",
     "CREATE INDEX IF NOT EXISTS idx_life_events_scope ON life_events(scope, kind, ts)",
+    """CREATE TABLE IF NOT EXISTS life_workloads (
+        scope TEXT NOT NULL,
+        turn_id TEXT NOT NULL,
+        seconds REAL NOT NULL,
+        updated_at REAL NOT NULL,
+        PRIMARY KEY(scope,turn_id)
+    )""",
 )
 
 _PHASE_LABELS = {
@@ -44,6 +51,10 @@ _TERMINAL = {
     "failed": "failed", "uncertain": "uncertain", "skipped": "skipped",
     "interrupted": "interrupted", "empty": "completed",
 }
+_INTERNAL_ACTIONS = {
+    "get_time", "search_memory", "cite_memory", "regulate_life",
+    "autonomous_feedback", "activity_decision",
+}
 
 
 @dataclass(frozen=True)
@@ -55,6 +66,9 @@ class LifeConfig:
     auto_rest_energy: float = 0.18
     auto_rest_pressure: float = 0.88
     auto_rest_minutes: int = 90
+    rest_recovery_minutes: float = 45
+    idle_energy_per_hour: float = 0.012
+    work_energy_per_hour: float = 0.01
     max_rest_minutes: int = 480
     max_wake_minutes: int = 240
     regulation_cooldown_seconds: int = 300
@@ -71,6 +85,9 @@ class LifeConfig:
             auto_rest_energy=float(os.getenv("BINES_LIFE_AUTO_REST_ENERGY", "0.18")),
             auto_rest_pressure=float(os.getenv("BINES_LIFE_AUTO_REST_PRESSURE", "0.88")),
             auto_rest_minutes=int(os.getenv("BINES_LIFE_AUTO_REST_MINUTES", "90")),
+            rest_recovery_minutes=float(os.getenv("BINES_LIFE_REST_RECOVERY_MINUTES", "45")),
+            idle_energy_per_hour=float(os.getenv("BINES_LIFE_IDLE_ENERGY_PER_HOUR", "0.012")),
+            work_energy_per_hour=float(os.getenv("BINES_LIFE_WORK_ENERGY_PER_HOUR", "0.01")),
             max_rest_minutes=int(os.getenv("BINES_LIFE_MAX_REST_MINUTES", "480")),
             max_wake_minutes=int(os.getenv("BINES_LIFE_MAX_WAKE_MINUTES", "240")),
             regulation_cooldown_seconds=int(os.getenv("BINES_LIFE_REGULATION_COOLDOWN", "300")),
@@ -85,6 +102,11 @@ class LifeConfig:
             raise ValueError("自动休息压力阈值必须在 0.5 到 0.98 之间")
         if not 5 <= config.auto_rest_minutes <= config.max_rest_minutes <= 12 * 60:
             raise ValueError("自动/最长休息时长配置无效")
+        if not math.isfinite(config.rest_recovery_minutes) or not 15 <= config.rest_recovery_minutes <= 120:
+            raise ValueError("午睡恢复时间尺度必须为 15 到 120 分钟")
+        if any(not math.isfinite(value) or not 0 <= value <= 0.1
+               for value in (config.idle_energy_per_hour, config.work_energy_per_hour)):
+            raise ValueError("每小时精力消耗必须为 0 到 0.1")
         if not 5 <= config.max_wake_minutes <= 8 * 60:
             raise ValueError("最长清醒时长配置无效")
         if not 0 <= config.regulation_cooldown_seconds <= 3600:
@@ -122,18 +144,28 @@ def _phase(now: float, last_human_at: float = 0, config: LifeConfig | None = Non
     return "active"
 
 
-def _energy_delta(phase: str, seconds: float) -> tuple[float, float]:
+def _energy_delta(phase: str, seconds: float, config: LifeConfig | None = None) -> tuple[float, float]:
+    config = config or LifeConfig()
     hours = seconds / 3600
     rates = {
         "sleeping": (0.11, -0.13),
-        "resting": (0.085, -0.105),
-        "night_awake": (-0.07, 0.09),
+        "night_awake": (-3 * config.idle_energy_per_hour, 0.09),
         "waking": (0.035, -0.025),
-        "active": (-0.026, 0.035),
-        "winding_down": (-0.045, 0.06),
+        # "active" means awake, including waiting without doing any work.
+        "active": (-config.idle_energy_per_hour, 0.035),
+        "winding_down": (-1.5 * config.idle_energy_per_hour, 0.06),
     }
     energy, pressure = rates[phase]
     return energy * hours, pressure * hours
+
+
+def _rest_recovery(energy: float, pressure: float, seconds: float,
+                   recovery_minutes: float = 45) -> tuple[float, float]:
+    """A short nap restores quickly at first, then levels off without a reset."""
+    remaining = math.exp(-max(0, seconds) / (recovery_minutes * 60))
+    energy_target, pressure_target = max(energy, 0.92), min(pressure, 0.12)
+    return (energy_target + (energy - energy_target) * remaining,
+            pressure_target + (pressure - pressure_target) * remaining)
 
 
 class LifeLedger:
@@ -259,10 +291,24 @@ class LifeLedger:
         regulation_before = dict(state.get("regulation") or {})
         while cursor < now:
             end = min(now, cursor + 3600)
+            local = datetime.fromtimestamp(cursor, ZONE)
+            next_hour = (local.replace(minute=0, second=0, microsecond=0)
+                         + timedelta(hours=1)).timestamp()
+            # A sample may cross nap expiry, a wake message or the sleep window.
+            # Split there so one delayed observation cannot miss part of a nap.
+            boundaries = (next_hour, regulation_before.get("set_at", 0),
+                          regulation_before.get("until", 0), last_human, last_human + 20 * 60)
+            for boundary in boundaries:
+                if cursor < float(boundary or 0) < end:
+                    end = float(boundary)
             phase = self._effective_phase((cursor + end) / 2, last_human, state)
-            energy_delta, pressure_delta = _energy_delta(phase, end - cursor)
-            energy = _number(energy + energy_delta, energy)
-            pressure = _number(pressure + pressure_delta, pressure)
+            if phase == "resting":
+                energy, pressure = _rest_recovery(energy, pressure, end - cursor,
+                                                  self.config.rest_recovery_minutes)
+            else:
+                energy_delta, pressure_delta = _energy_delta(phase, end - cursor, self.config)
+                energy = _number(energy + energy_delta, energy)
+                pressure = _number(pressure + pressure_delta, pressure)
             cursor = end
         regulation = self._regulation_at(state, now, last_human)
         if (regulation.get("source") == "automatic" and regulation.get("mode") == "rest"
@@ -345,10 +391,34 @@ class LifeLedger:
             return
         now = self.clock()
         state = self._advance(now)
-        if record.get("status") not in {"started", "empty"}:
-            state["energy"] = _number(float(state.get("energy") or 0.72) - 0.02, 0.7)
-            state["sleep_pressure"] = _number(float(state.get("sleep_pressure") or 0.28) + 0.015, 0.3)
-            self._save(state, now)
+        # Former per-record cost charged tools, native receipts and feedback
+        # separately. Charge observed work time once per turn; audits are free.
+        if record.get("category") != "turn" or record.get("status") == "started":
+            return
+        elapsed = record.get("duration_seconds")
+        if elapsed is None:
+            elapsed = max(0, float(record.get("finished_at") or ts)
+                          - float(record.get("started_at") or ts))
+        seconds = _number(elapsed, 0, 0, 3600)
+        turn_id = str(record.get("turn_id") or source_ref)
+        previous = self.repo.conn.execute(
+            "SELECT seconds FROM life_workloads WHERE scope=? AND turn_id=?", (scope, turn_id)
+        ).fetchone()
+        charged = float(previous["seconds"]) if previous else 0
+        additional = max(0, seconds - charged)
+        if not additional:
+            return
+        self.repo.conn.execute(
+            "INSERT INTO life_workloads VALUES(?,?,?,?) "
+            "ON CONFLICT(scope,turn_id) DO UPDATE SET seconds=excluded.seconds,updated_at=excluded.updated_at",
+            (scope, turn_id, seconds, now),
+        )
+        hours = additional / 3600
+        state["energy"] = _number(state.get("energy"), 0.72) - self.config.work_energy_per_hour * hours
+        state["sleep_pressure"] = _number(state.get("sleep_pressure"), 0.28) + 0.015 * hours
+        state["energy"] = _number(state["energy"], 0.72)
+        state["sleep_pressure"] = _number(state["sleep_pressure"], 0.28)
+        self._save(state, now)
 
     def retract_experience(self, source_ref: str) -> None:
         row = self.repo.conn.execute(
@@ -466,7 +536,11 @@ class LifeLedger:
                     result["assistant_turns"] += 1
             else:
                 record = payload.get("record") or {}
-                if record.get("autonomous") and record.get("category") != "feedback":
+                external_tool = (record.get("category") == "tool"
+                                 and not str(record.get("action") or "").startswith("activity_")
+                                 and record.get("action") not in _INTERNAL_ACTIONS
+                                 and record.get("status") in {"succeeded", "completed", "sent", "failed", "uncertain"})
+                if record.get("autonomous") and external_tool:
                     result["autonomous_actions"] += 1
                     if record.get("status") in {"succeeded", "completed", "sent"}:
                         result["successful_actions"] += 1
@@ -499,9 +573,11 @@ class LifeLedger:
         if cached and cached[0] == signature:
             return [dict(goal) for goal in cached[1]]
         grouped: Dict[str, Dict[str, Any]] = {}
+        # Strip the event-side prefix so the experiences primary key stays searchable.
         rows = self.repo.conn.execute(
             "SELECT le.* FROM life_events le LEFT JOIN experiences e "
-            "ON le.source_ref='life:'||e.source_ref LEFT JOIN memories m ON m.id=e.memory_id "
+            "ON e.source_ref=substr(le.source_ref,6) AND substr(le.source_ref,1,5)='life:' "
+            "LEFT JOIN memories m ON m.id=e.memory_id "
             "WHERE le.kind='experience' AND le.scope=? AND le.ts<=? "
             "AND (e.source_ref IS NULL OR m.deleted=0) ORDER BY le.ts,le.source_ref",
             (viewer_scope, now),
@@ -509,15 +585,20 @@ class LifeLedger:
         for row in rows:
             record = (json.loads(row["payload"]).get("record") or {})
             candidate = record.get("candidate") or {}
-            if (not record.get("autonomous") or not candidate.get("topic")
+            activity = record.get("activity") or {}
+            topic = activity.get("topic") or candidate.get("topic")
+            if ((not record.get("autonomous") and not activity.get("id")) or not topic
                     or record.get("category") == "feedback"
                     or record.get("action") == "autonomous_feedback"):
                 continue
             turn_id = str(record.get("turn_id") or row["source_ref"])
-            goal = grouped.setdefault(turn_id, {
-                "id": hashlib.sha256(turn_id.encode()).hexdigest()[:16],
-                "title": str(candidate["topic"])[:120],
-                "intent": str(candidate.get("intent") or "")[:500],
+            activity_id = str(activity.get("id") or (candidate.get("activity") or {}).get("id")
+                              or candidate.get("id") or turn_id)
+            goal = grouped.setdefault(activity_id, {
+                "id": hashlib.sha256(activity_id.encode()).hexdigest()[:16],
+                "activity_id": activity_id,
+                "title": str(topic)[:120],
+                "intent": str(activity.get("intent") or candidate.get("intent") or "")[:500],
                 "kind": str(candidate.get("kind") or ""),
                 "status": "active",
                 "created_at": float(record.get("started_at") or row["ts"]),
@@ -526,11 +607,26 @@ class LifeLedger:
                 "result": "",
                 "_successful": False,
                 "_failed": False,
+                "_persistent": False,
+                "_turns": set(),
             })
+            goal["_turns"].add(turn_id)
             goal["updated_at"] = max(goal["updated_at"], float(row["ts"]))
             action, status = record.get("action"), record.get("status")
             if action == "autonomous_turn" or record.get("category") == "turn":
-                goal["status"] = _TERMINAL.get(status, "active")
+                goal["title"] = str(topic)[:120]
+                goal["intent"] = str(activity.get("intent") or candidate.get("intent") or "")[:500]
+                if activity.get("mode"):
+                    goal["_persistent"] = True
+                    mode = activity["mode"]
+                    if mode == "finish":
+                        goal["status"] = "completed"
+                    elif mode == "pause" or status == "uncertain":
+                        goal["status"] = "paused"
+                    else:
+                        goal["status"] = "active"
+                else:
+                    goal["status"] = _TERMINAL.get(status, "active")
                 if record.get("result"):
                     goal["result"] = str(record["result"])[:600]
             elif goal["status"] == "active" and status in {"failed", "uncertain", "interrupted"}:
@@ -539,8 +635,11 @@ class LifeLedger:
                 goal["_successful"] = True
         goals = []
         for goal in grouped.values():
-            if goal["status"] == "active" and now - goal["updated_at"] >= 6 * 3600:
+            if (not goal["_persistent"] and goal["status"] == "active"
+                    and now - goal["updated_at"] >= 6 * 3600):
                 goal["status"] = "completed" if goal["_successful"] else "interrupted" if goal["_failed"] else "skipped"
+            goal["batches"] = len(goal.pop("_turns"))
+            goal.pop("_persistent", None)
             goal.pop("_successful", None)
             goal.pop("_failed", None)
             goals.append(goal)
@@ -596,7 +695,8 @@ class LifeLedger:
                 "wake_cycles": int(state.get("wake_cycles") or 0),
                 "self_regulation_enabled": True,
                 "today": self._today(now, viewer_scope),
-                "current_focus": next((goal["title"] for goal in goals if goal["status"] == "active"), ""),
+                "current_focus": next((goal["title"] for goal in goals
+                                       if goal["status"] in {"active", "paused"}), ""),
             }
             if viewer_scope == OWNER_SCOPE:
                 result.update(goals=goals, milestones=self._milestones(state, now),

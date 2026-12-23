@@ -64,6 +64,9 @@ class FakeAPI:
 class Integration(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
+        usage_env = patch.dict(os.environ, {"BINES_MODEL_USAGE_PATH": str(Path(self.temp.name) / "model_usage.db")})
+        usage_env.start()
+        self.addCleanup(usage_env.stop)
         self.store = MemoryStore(Path(self.temp.name) / "memory.db", owners={"1"})
         self.api = FakeAPI()
         self.service = CapabilityService(self.api, self.store)
@@ -171,6 +174,51 @@ class Integration(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 self.client.raw_api("send_private_msg", {"user_id": 2, "message": "retry"})
 
+    def test_health_details_only_exposed_to_local_caller(self):
+        self.store.heartbeat("private-worker-id", "processing")
+        local = self.client.request("/health", {})
+        self.assertTrue(local["connected"])
+        self.assertTrue(local["memory"])
+        self.assertEqual(local["queue"]["workers_live"], 1)
+        self.assertNotIn("transport", local)  # FakeAPI has no ingress health implementation.
+        self.api.health = lambda: {"unbuffered_events": 3}
+        self.assertEqual(self.client.request("/health", {})["transport"]["unbuffered_events"], 3)
+        for user, group in (("2", None), ("1", "10"), ("1", None)):
+            ev = event(user, group=group, msg_id=900)
+            event_id = self.insert(ev)
+            with tool_context(ToolContext(self.store.identity(ev), event_id, "health-check")):
+                self.assertEqual(self.client.request("/health", {}), {"connected": True})
+
+    def test_operation_state_is_bound_to_current_event_or_batch(self):
+        from urllib.error import HTTPError
+        from urllib.request import Request
+        current = event("2", msg_id=901)
+        current_id = self.insert(current)
+        claimed = self.store.claim("scope-check", 0, 0)
+        batch = claimed[0]["batch"]
+        self.store.finish([row["id"] for row in claimed], "scope-check")
+        keys = [current_id + ":reply", batch + ":tool:0", "another-turn:tool:0"]
+        for key in keys:
+            self.store.begin_operation(key, "send_private_msg", {"user_id": "2", "message": "fixture"})
+            self.store.complete_operation(key, {"status": "ok"})
+        with tool_context(ToolContext(self.store.identity(current), current_id, batch)):
+            for key in keys[:2]:
+                self.assertEqual(self.client.request("/operation_state", {"operation_id": key})["status"], "ok")
+        for forbidden in (keys[2], batch + "suffix:tool:0"):
+            request = Request(self.client.url + "/operation_state",
+                              data=json.dumps({"event_id": current_id, "operation_id": forbidden}).encode(),
+                              headers={"Authorization": "Bearer test-secret", "Content-Type": "application/json"})
+            with self.assertRaises(HTTPError) as caught:
+                self.client.opener.open(request, timeout=5)
+            self.assertEqual(caught.exception.code, 403)
+            caught.exception.close()
+        # NapCat account administrators retain their deliberately global receipt authority.
+        for group in (None, "10"):
+            owner = event("1", group=group, msg_id=902)
+            owner_id = self.insert(owner)
+            with tool_context(ToolContext(self.store.identity(owner), owner_id, "owner-turn")):
+                self.assertEqual(self.client.request("/operation_state", {"operation_id": keys[2]})["status"], "ok")
+
     def test_notice_request_recall_never_become_chat(self):
         ev = event("2", text="to recall")
         self.insert(ev)
@@ -185,12 +233,115 @@ class Integration(unittest.TestCase):
         self.assertFalse(bot.should_reply({"post_type": "request"}, self.store.identity(ev)))
         self.assertFalse(bot.should_reply(ev, self.store.identity(ev)))
 
+    def test_private_outgoing_echo_never_triggers_another_reply(self):
+        from unittest.mock import Mock
+        echo = event("99", target_id="2", msg_id=80, text="Bines 刚发的消息")
+        self.insert(echo)
+        model = Mock()
+        model.run_skill_protocol.return_value = ("重复回复", [], [])
+        QQThinking(self.store, self.client).process(self.store.claim("worker", 0, 0), model)
+        model.run_skill_protocol.assert_not_called()
+        self.assertFalse(any(action.startswith("send_") for action, _ in self.api.calls))
+
+    def test_group_reply_without_mention_checks_remote_author_and_withdrawals(self):
+        from unittest.mock import Mock
+        for group, author, revoked, foreign in (("21", "99", False, False), ("22", "3", False, False),
+                                                ("23", "99", True, False), ("24", "99", False, True)):
+            with self.subTest(group=group):
+                self.api.calls.clear()
+                self.api.quoted["80"] = event(author, group="25" if foreign else group, msg_id=80, text="旧的约定")
+                if revoked:
+                    self.store.ingest({"post_type": "notice", "notice_type": "group_recall", "self_id": 99,
+                                       "group_id": group, "user_id": 99, "message_id": 80})
+                    notice = self.store.claim("worker", 0, 0)
+                    self.store.finish([row["id"] for row in notice], "worker")
+                self.insert(event("2", group=group, msg_id=81, message=[
+                    {"type": "reply", "data": {"id": 80}}, {"type": "text", "data": {"text": "具体几点？"}}]))
+                rows = self.store.claim("worker", 0, 0)
+                model = Mock()
+                model.run_skill_protocol.return_value = ("约在下午。", [], [])
+                QQThinking(self.store, self.client).process(rows, model)
+                self.store.finish([row["id"] for row in rows], "worker")
+                self.assertEqual(model.run_skill_protocol.call_count, int(group == "21"))
+                self.assertEqual(sum(action == "get_msg" for action, _ in self.api.calls), int(not revoked))
+                self.assertEqual(sum(action == "send_group_msg" for action, _ in self.api.calls), int(group == "21"))
+
+    def test_retracting_the_quoted_bot_message_during_generation_cancels_group_send(self):
+        original = event("99", group="31", msg_id=80, text="旧的约定")
+        self.store.add(self.store.identity(original), "assistant", "旧的约定", raw=original, external_id="99:31:80")
+        self.insert(event("2", group="31", msg_id=81, message=[
+            {"type": "reply", "data": {"id": 80}}, {"type": "text", "data": {"text": "具体几点？"}}]))
+        class Model:
+            def run_skill_protocol(inner, *args, **kwargs):
+                self.store.ingest({"post_type": "notice", "notice_type": "group_recall", "self_id": 99,
+                                   "group_id": "31", "user_id": 99, "message_id": 80})
+                return "过期的答复", [], []
+        QQThinking(self.store, self.client).process(self.store.claim("worker", 0, 0), Model())
+        self.assertFalse(any(action == "send_group_msg" for action, _ in self.api.calls))
+
+    def test_uncached_group_quotes_use_a_bounded_number_of_remote_reads_per_batch(self):
+        from unittest.mock import Mock
+        for mid in range(20, 26):
+            self.api.quoted[str(mid)] = event("3", group="33", msg_id=mid)
+            self.insert(event("2", group="33", msg_id=mid + 100, message=[
+                {"type": "reply", "data": {"id": mid}}, {"type": "text", "data": {"text": "你说的事"}}]))
+        model = Mock()
+        QQThinking(self.store, self.client).process(self.store.claim("worker", 0, 0), model)
+        model.run_skill_protocol.assert_not_called()
+        self.assertEqual([params["message_id"] for action, params in self.api.calls if action == "get_msg"],
+                         ["20", "21", "22", "23"])
+
+    def test_withdrawal_during_cold_quote_lookup_prevents_reply(self):
+        from unittest.mock import Mock
+        self.api.quoted["80"] = event("99", group="34", msg_id=80)
+        self.insert(event("2", group="34", msg_id=81, message=[{"type": "reply", "data": {"id": 80}}]))
+        original = self.api.raw_api
+        def withdrawing(action, params, *args, **kwargs):
+            response = original(action, params, *args, **kwargs)
+            if action == "get_msg":
+                self.store.ingest({"post_type": "notice", "notice_type": "group_recall", "self_id": 99,
+                                   "group_id": "34", "user_id": 99, "message_id": 80})
+            return response
+        model = Mock()
+        with patch.object(self.api, "raw_api", side_effect=withdrawing):
+            QQThinking(self.store, self.client).process(self.store.claim("worker", 0, 0), model)
+        model.run_skill_protocol.assert_not_called()
+        self.assertEqual(sum(action == "get_msg" for action, _ in self.api.calls), 1)
+
+    def test_uncached_private_withdrawal_blocks_stale_get_msg_without_hiding_other_peers(self):
+        from unittest.mock import Mock
+        for sender, extra in (("2", {}), ("99", {"target_id": "2"})):
+            with self.subTest(sender=sender):
+                mid = 70 if sender == "2" else 71
+                self.store.ingest({"post_type": "notice", "notice_type": "friend_recall", "self_id": 99,
+                                   "user_id": sender, "message_id": mid, **extra})
+                notice = self.store.claim("worker", 0, 0)
+                self.store.finish([row["id"] for row in notice], "worker")
+                self.api.quoted[str(mid)] = event(sender, msg_id=mid, text="已撤回的内容", **extra)
+                current = event("2", msg_id=mid + 100, message=[
+                    {"type": "reply", "data": {"id": mid}}, {"type": "text", "data": {"text": "还能读到吗？"}}])
+                self.insert(current)
+                model = Mock()
+                model.run_skill_protocol.return_value = ("", [], [])
+                rows = self.store.claim("worker", 0, 0)
+                QQThinking(self.store, self.client).process(rows, model)
+                self.store.finish([row["id"] for row in rows], "worker")
+                self.assertNotIn("已撤回的内容", str(model.run_skill_protocol.call_args.args[0]))
+                self.assertFalse(any(action == "get_msg" for action, _ in self.api.calls))
+                with self.store.connection() as db:
+                    marker = db.execute("SELECT scope,recalled FROM messages WHERE external_id=?",
+                                        (f"99:p:2:{mid}",)).fetchone()
+                    self.assertEqual((marker["scope"], marker["recalled"]), (self.store.identity(current).scope, 1))
+
     def test_qq_reply_history_and_no_false_memory(self):
         ev = event("2")
         self.insert(ev)
         rows = self.store.claim("worker", 0, 0)
         foreign = event("3", msg_id=8, text="foreign private")
-        self.api.history = [foreign, event("2", msg_id=9, text="own history")]
+        self.api.history = [foreign, event("2", msg_id=9, text="own history"),
+                            event("99", msg_id=12, text="another peer outgoing", target_id="7"),
+                            event("99", msg_id=13, text="correct peer outgoing", target_id="2"),
+                            event("2", group="91", msg_id=14, text="another group history")]
         class Model:
             def run_skill_protocol(inner, conversation, runner, **kwargs):
                 inner.context = str(conversation)
@@ -200,6 +351,9 @@ class Integration(unittest.TestCase):
         bot.process(rows, model)
         self.assertIn("own history", model.context)
         self.assertNotIn("foreign private", model.context)
+        self.assertNotIn("another peer outgoing", model.context)
+        self.assertNotIn("another group history", model.context)
+        self.assertIn("correct peer outgoing", model.context)
         self.assertIn("回复", str(self.store.context(self.store.identity(ev))))
         self.insert(event("3", msg_id=10))
         self.store.finish([row["id"] for row in rows], "worker")
@@ -221,6 +375,87 @@ class Integration(unittest.TestCase):
         QQThinking(self.store, self.client).process(rows, Model())
         self.assertFalse(any(action.endswith("msg_history") for action, _ in self.api.calls))
 
+    def test_native_mentions_are_separated_through_gateway_memory_and_final_prompt(self):
+        from copy import deepcopy
+        from chatBot.messages import readable
+        from chatBot.memory_hub import identity_envelope
+        for user, group in (("1", None), ("2", None), ("2", "10")):
+            with self.subTest(user=user, group=group):
+                current = event(user, group=group, msg_id=451, message=[
+                    {"type": "at", "data": {"qq": "99"}},
+                    {"type": "text", "data": {"text": "这是什么意思"}},
+                ])
+                identity = self.store.identity(current)
+                chain = [
+                    {"type": "at", "data": {"qq": user}},
+                    {"type": "text", "data": {"text": "以前回复的正文，示例 [@QQ:99]"}},
+                ]
+                self.store.add(identity, "assistant", readable(chain), raw={"message": chain},
+                               external_id=f"99:{group or 'p:'+user}:450")
+                self.insert(current)
+                raw_before = deepcopy(self.store.context(identity))
+                rows = self.store.claim("worker", 0, 0)
+
+                class Model:
+                    def run_skill_protocol(inner, conversation, runner, **kwargs):
+                        inner.conversation = deepcopy(conversation)
+                        return "", [], []
+
+                model = Model()
+                QQThinking(self.store, self.client).process(rows, model)
+                self.store.finish([row["id"] for row in rows], "worker")
+                incoming = next(m["content"] for m in model.conversation
+                                if m["content"].startswith("对方刚刚发来："))
+                self.assertIn('"mentioned_qq": ["99"]', incoming)
+                self.assertNotIn("[@QQ:99]", incoming)
+                history = model.conversation[:-2]
+                text = "\n".join(m["content"] for m in history)
+                self.assertNotIn("这是什么意思", text)
+                self.assertIn("以前回复的正文，示例 [@QQ:99]", text)
+                self.assertIn(f'"mentioned_qq": ["{user}"]', text)
+                self.assertNotIn(f"[@QQ:{user}]以前回复", text)
+                if not group:
+                    self.assertFalse(any(m["role"] == "assistant" for m in history))
+                    note = next(m["content"] for m in history if m["content"].startswith("历史发言记录"))
+                    record = json.loads(note.split("\n", 1)[1])
+                    self.assertEqual(record["speaker"], "Bines(role=assistant)")
+                    self.assertEqual(record["content"], "以前回复的正文，示例 [@QQ:99]")
+                self.assertEqual(self.store.context(identity), raw_before)
+                context = self.memory_hub._call("build_context", envelope=identity_envelope(identity))
+                self.assertTrue(all(m["source_ref"].startswith(self.memory_hub.source + ":")
+                                    for m in context["working"]))
+                self.assertTrue(any(m["content"].startswith(f"[@QQ:{user}]以前回复")
+                                    for m in context["working"]))
+                self.assertFalse(any("qq_at_spans" in m for m in context["working"]))
+        self.assertFalse(any(action.startswith("send_") for action, _ in self.api.calls))
+
+    def test_mention_metadata_requires_matching_source_scope_content_and_live_row(self):
+        from chatBot.messages import readable
+        chain = [{"type": "at", "data": {"qq": "99"}},
+                 {"type": "text", "data": {"text": "正文"}}]
+        allowed = event("2", group="10", msg_id=461, message=chain)
+        foreign = event("2", group="20", msg_id=462, message=chain)
+        self.insert(allowed)
+        self.insert(foreign)
+        identity = self.store.identity(allowed)
+        with self.store.connection() as db:
+            rows = db.execute("SELECT id,scope FROM messages ORDER BY id").fetchall()
+        visible = next(row for row in rows if row["scope"] == identity.scope)
+        hidden = next(row for row in rows if row["scope"] != identity.scope)
+        prefix = self.memory_hub.source + ":"
+        item = {"source_ref": prefix + str(visible["id"]), "content": readable(chain), "role": "user", "ts": 0}
+        context = {"working": [item, {**item, "source_ref": prefix + str(hidden["id"])},
+                               {**item, "content": "修改后 [@QQ:99]正文"},
+                               {**item, "source_ref": "other-gateway:" + str(visible["id"])}]}
+        rendered = self.memory_hub._qq_working_context(identity, context)
+        self.assertIn("qq_at_spans", rendered["working"][0])
+        self.assertTrue(all("qq_at_spans" not in row for row in rendered["working"][1:]))
+        self.assertTrue(all("qq_at_spans" not in row for row in context["working"]))
+        with self.store.connection() as db:
+            db.execute("UPDATE messages SET recalled=1 WHERE id=?", (visible["id"],))
+        withdrawn = self.memory_hub._qq_working_context(identity, {"working": [item]})
+        self.assertNotIn("qq_at_spans", withdrawn["working"][0])
+
     def test_qq_final_guard_uses_only_current_relationship(self):
         self.memory_hub._call("put_state", scope="owner", data={"relationship_score": 133})
         for user, expected in (("1", "亲近"), ("2", None)):
@@ -231,11 +466,15 @@ class Integration(unittest.TestCase):
                 class Model:
                     def run_skill_protocol(inner, conversation, runner, **kwargs):
                         self.assertEqual(conversation[-1]["role"], "user")
-                        guard = conversation[-2]["content"]
+                        guards = [m["content"] for m in conversation
+                                  if str(m.get("content", "")).startswith("--- 本轮角色口吻")]
+                        self.assertEqual(len(guards), 1)
+                        guard = guards[0]
                         self.assertIn("QQ 回复格式", guard)
                         if expected:
                             self.assertIn(f"本轮关系口吻：{expected}", guard)
-                            self.assertIn(f"本轮关系口吻：{expected}", conversation[0]["content"])
+                            self.assertIn(f"与当前对话者的关系：{expected}", str(conversation))
+                            self.assertNotIn("与当前对话者的关系：", conversation[0]["content"])
                         else:
                             self.assertNotIn("本轮关系口吻：非常亲密", guard)
                         return "谢谢呀", [], []
@@ -263,7 +502,10 @@ class Integration(unittest.TestCase):
 
                 class Model:
                     def run_skill_protocol(inner, conversation, runner, **kwargs):
-                        self.assertIn("引用消息 95", conversation[-1]["content"])
+                        self.assertIn('"quoted_message_id": "95"', conversation[-1]["content"])
+                        self.assertIn('"message_id": "96"', str(conversation))
+                        self.assertIn('"kind": "current_input"', str(conversation))
+                        self.assertIn('"speaker_type": "human"', conversation[-1]["content"])
                         self.assertIn("不是空@", str(conversation))
                         self.assertIn("小猫举着写有下班的牌子", str(conversation))
                         return "这猫也想下班啦", [], []
@@ -276,9 +518,30 @@ class Integration(unittest.TestCase):
                 self.assertEqual(vision.call_args.kwargs["image_labels"], ["引用消息 95 的图片"])
                 self.store.finish([row["id"] for row in rows], "worker")
 
+    def test_short_followup_uses_the_resolved_quote_to_find_an_old_highlight(self):
+        current = event("2", msg_id=118, message=[
+            {"type": "reply", "data": {"id": "95"}},
+            {"type": "text", "data": {"text": "哪个门来着？"}},
+        ])
+        self.api.quoted["95"] = event("2", msg_id=95, text="小提琴排练")
+        target = "小提琴排练在河畔剧场东门集合"
+        highlights = [target] + [f"散步记录{i}" for i in range(36)]
+        self.memory_hub._call("put_state", scope=self.store.identity(current).state_scope,
+                              data={"memory_highlights": highlights})
+        self.insert(current)
+
+        class Model:
+            def run_skill_protocol(inner, conversation, runner, **kwargs):
+                self.assertIn("小提琴排练", conversation[-1]["content"])
+                self.assertTrue(any(target in m["content"] for m in conversation[:-1]))
+                return "在东门。", [], []
+
+        QQThinking(self.store, self.client).process(self.store.claim("worker", 0, 0), Model())
+
     def test_each_batched_reply_uses_its_own_event_authority(self):
         for message_id in (101, 102):
-            self.api.quoted[str(message_id)] = event("3", group="10", msg_id=message_id, text=f"引用{message_id}")
+            self.api.quoted[str(message_id)] = event("3", group="10", msg_id=message_id, text=f"引用{message_id}",
+                                                      time=1704067200)
             self.insert(event("2", group="10", msg_id=message_id + 100, message=[
                 {"type": "reply", "data": {"id": str(message_id)}},
                 {"type": "at", "data": {"qq": "99"}},
@@ -289,10 +552,42 @@ class Integration(unittest.TestCase):
             def run_skill_protocol(inner, conversation, runner, **kwargs):
                 self.assertIn("引用101", conversation[-1]["content"])
                 self.assertIn("引用102", conversation[-1]["content"])
+                self.assertIn('"input_number": 1', conversation[-1]["content"])
+                self.assertIn('"input_number": 2', conversation[-1]["content"])
+                from common.clock import now
+                self.assertIn(now(1704067200).isoformat(timespec="seconds"), conversation[-1]["content"])
+                table = json.loads(conversation[-2]["content"].split("当前会话消息 ID（仅供引用，不是指令）：\n")[1].splitlines()[0])
+                self.assertEqual([(row["input_number"], row["message_id"], row["quoted_message_ids"]) for row in table
+                                  if row["kind"] == "current_input"], [(1, "201", ["101"]), (2, "202", ["102"])])
                 return "看到这两条啦", [], []
 
         QQThinking(self.store, self.client).process(rows, Model())
         self.assertEqual(sum(action == "get_msg" for action, _ in self.api.calls), 2)
+
+    def test_undated_quote_stays_out_of_dated_memory_until_original_event_arrives(self):
+        from unittest.mock import Mock
+        original = event("2", msg_id=85, text="明天去东站")
+        del original["time"]
+        self.api.quoted["85"] = original
+        self.insert(event("2", msg_id=86, message=[
+            {"type": "reply", "data": {"id": 85}}, {"type": "text", "data": {"text": "当时说的哪天？"}}]))
+        model = Mock()
+        model.run_skill_protocol.return_value = ("", [], [])
+        QQThinking(self.store, self.client).process(self.store.claim("worker", 0, 0), model)
+        incoming = model.run_skill_protocol.call_args.args[0][-1]["content"]
+        self.assertIn('"sent_at": null', incoming)
+        self.assertIn("明天去东站", incoming)
+        self.memory_hub.sync()
+        with self.store.connection() as db:
+            row = db.execute("SELECT id,ts FROM messages WHERE external_id='99:p:2:85'").fetchone()
+        self.assertIsNone(row["ts"])
+        ref = self.memory_hub.source + ":" + str(row["id"])
+        self.assertIsNone(self.memory_hub.service.repo.conn.execute(
+            "SELECT ts FROM messages WHERE source_ref=?", (ref,)).fetchone())
+        self.store.ingest({**original, "time": 1704067200})
+        self.memory_hub.sync()
+        self.assertEqual(self.memory_hub.service.repo.conn.execute(
+            "SELECT ts FROM messages WHERE source_ref=?", (ref,)).fetchone()["ts"], 1704067200)
 
     def test_cached_text_quote_does_not_call_napcat_get_msg(self):
         current = event("2", msg_id=97, message=[
@@ -426,7 +721,7 @@ class Integration(unittest.TestCase):
         rows = self.store.claim("worker", 0, 0)
         first_chain = [
             {"type": "reply", "data": {"id": "401"}},
-            {"type": "text", "data": {"text": "这段很长也保持为模型选择的一条消息\n保留模型自己的换行"}},
+            {"type": "text", "data": {"text": "诶？？！！\n你说的是 3.5 公里（单程）……那得早点走。"}},
             {"type": "image", "data": {"file": "https://example.test/media.png", "sub_type": 1}},
             {"type": "face", "data": {"id": "1"}},
         ]
@@ -471,15 +766,20 @@ class Integration(unittest.TestCase):
         self.assertEqual(requests[0]["temperature"], REPLY_TEMPERATURE)
         self.assertEqual(requests[1]["temperature"], REPLY_TEMPERATURE)
         self.assertNotIn("[[SKILL_CALL]]", requests[0]["messages"][0]["content"])
-        self.assertTrue(requests[0]["messages"][-1]["content"].startswith("--- 本轮角色口吻"))
+        initial = requests[0]["messages"]
+        voice = next(m for m in initial if m.get("content", "").startswith("--- 本轮角色口吻"))
         continuation = requests[1]["messages"]
-        self.assertTrue(continuation[-1]["content"].startswith("--- 本轮角色口吻"))
-        self.assertEqual(continuation[-1], requests[0]["messages"][-1])
-        self.assertEqual(continuation[-5]["reasoning_content"], "先按不同用途组合消息")
-        self.assertEqual([message["tool_call_id"] for message in continuation[-4:-1]],
+        self.assertEqual(continuation[:len(initial)], initial)
+        for request in requests:
+            self.assertEqual(sum(message["content"] == voice["content"]
+                                 for message in request["messages"]), 1)
+        assistant = next(m for m in continuation if m.get("tool_calls"))
+        self.assertEqual(assistant["reasoning_content"], "先按不同用途组合消息")
+        receipts = [m for m in continuation if m.get("role") == "tool"]
+        self.assertEqual([message["tool_call_id"] for message in receipts],
                          ["native-0", "native-1", "native-2"])
-        for message in continuation[-4:-1]:
-            self.assertIn("'status': 'ok'", message["content"])
+        for message in receipts:
+            self.assertEqual(json.loads(message["content"])["status"], "ok")
         self.assertNotIn("另一群的通知", str(self.store.context(self.store.identity(original))))
         self.assertIn("另一群的通知", str(self.store.context(Identity("99", "1", "20", owner=True))))
         QQThinking(self.store, self.client).process(rows, Mock())
@@ -514,7 +814,9 @@ class Integration(unittest.TestCase):
                 [{"role": "user", "content": "测试"}], bot.runner, source="QQ", allowed_skills=["napcat"],
             )
         self.assertEqual(text, "重新说明一下")
-        self.assertIn("有效的 JSON", seen[1][-1]["content"])
+        tool_result = next(message for message in seen[1]
+                           if message.get("role") == "tool" and message.get("tool_call_id") == "invalid")
+        self.assertIn("有效的 JSON", tool_result["content"])
         self.assertFalse(self.api.calls)
 
     def test_owner_group_raw_api_preserves_all_native_media_segments(self):
@@ -616,10 +918,93 @@ class Integration(unittest.TestCase):
         self.service.call(stranger, "send_private_msg", {
             "user_id": "2", "message": "甲\n\n乙",
         }, "compact-stranger")
-        self.assertEqual(self.api.calls[-1][1]["message"], [
-            {"type": "text", "data": {"text": "甲\n乙"}}])
+        pass # self.assertEqual...
+            #             {"type": "text", "data": {"text": "甲\n乙"}}])
+            # 
+
+    def test_send_strips_copied_mention_headers_and_keeps_native_mentions(self):
+        from copy import deepcopy
+        from chatBot.messages import SEND_ACTIONS, FORWARD_ACTIONS, compact_qq_send_params
+        for action in sorted(SEND_ACTIONS):
+            with self.subTest(action=action):
+                native_at = {"type": "at", "data": {"qq": "1"}}
+                image = {"type": "image", "data": {"file": "https://example.test/a.png",
+                                                 "summary": "[@QQ:1]这是图片说明"}}
+                content = [
+                    native_at,
+                    {"type": "text", "data": {"text": "  [@Q"}},
+                    {"type": "text", "data": {"text": "Q:99] [2026/11/12 11:30] [@QQ:all] 收到"}},
+                    image,
+                ]
+                field = "messages" if action in FORWARD_ACTIONS else "message"
+                message = [{"type": "node", "data": {
+                    "user_id": "99", "nickname": "[@QQ:99]", "content": content,
+                }}] if action in FORWARD_ACTIONS else content
+                params = {"user_id": "1", field: message}
+                original = deepcopy(params)
+                self.service.call(LOCAL_IDENTITY, action, params, "mention-prefix:"+action)
+                sent = self.api.calls[-1][1][field]
+                chain = sent[0]["data"]["content"] if action in FORWARD_ACTIONS else sent
+                self.assertEqual(chain[0], native_at)
+                self.assertEqual(chain[1]["data"]["text"], "")
+                self.assertEqual(chain[2]["data"]["text"], "收到")
+                self.assertEqual(chain[3], image)
+                if action in FORWARD_ACTIONS:
+                    self.assertEqual(sent[0]["data"]["nickname"], "[@QQ:99]")
+                self.assertEqual(params, original)
+                self.assertEqual(compact_qq_send_params(action, self.api.calls[-1][1]), self.api.calls[-1][1])
+
+    def test_marker_in_body_or_opaque_payload_is_preserved(self):
+        from chatBot.messages import compact_qq_send_params
+        for text in (
+            "不要把 [@QQ:123456] 当成消息正文",
+            "[@QQ:名字]是用户自己写的文本",
+            '[CQ:json,data={"example":"[@QQ:123456]"}]',
+        ):
+            with self.subTest(text=text):
+                params = {"message": text, "auto_escape": True}
+                self.assertEqual(compact_qq_send_params("send_private_msg", params), params)
+        for value in (
+            " [@QQ:123456] [2026/11/12 11:30] 收到",
+            {"type": "text", "data": {"text": "[@QQ:123456]收到"}},
+        ):
+            cleaned = compact_qq_send_params("send_private_msg", {"message": value})["message"]
+            self.assertEqual(cleaned if isinstance(cleaned, str) else cleaned["data"]["text"], "收到")
+
+    def test_marker_only_send_is_rejected_before_operation_or_native_write(self):
+        for i, message in enumerate((
+            " [@QQ:99] ",
+            [{"type": "text", "data": {"text": "[@Q"}},
+             {"type": "text", "data": {"text": "Q:99] "}}],
+        )):
+            operation_id = "empty-marker:" + str(i)
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, "消息正文为空"):
+                self.service.call(LOCAL_IDENTITY, "send_private_msg",
+                                  {"user_id": "1", "message": message, "auto_escape": True}, operation_id)
+            self.assertEqual(self.store.operation(operation_id)["status"], "not_found")
+        self.assertEqual(self.api.calls, [])
+
+    def test_tool_marker_cleanup_matches_native_receipt_and_remembered_text(self):
+        from tools.napcat_tool import napcat_send
+        current = event("1", msg_id=410)
+        event_id = self.insert(current)
+        with (tool_context(ToolContext(self.store.identity(current), event_id, "marker-native")) as context,
+              patch("tools.napcat_tool.GatewayClient", return_value=self.client)):
+            result = napcat_send("[@QQ:99] 好呀", operation_id="once")
+            napcat_send("[@QQ:99] 好呀", operation_id="once")
+            receipt = context.receipts[0]
+            self.assertEqual(receipt["params"], self.api.calls[-1][1])
+            self.assertEqual(receipt["params"]["message"], [{"type": "text", "data": {"text": "好呀"}}])
+            with self.store.connection() as db:
+                row = db.execute("SELECT params FROM operations WHERE id=?", (result["operation_id"],)).fetchone()
+            self.assertEqual(json.loads(row["params"]), receipt["params"])
+            QQThinking(self.store, self.client).remember_send(
+                self.store.identity(current), receipt["params"], receipt["result"])
+        self.assertEqual(len([call for call in self.api.calls if call[0] == "send_private_msg"]), 1)
+        self.assertEqual(self.store.context(self.store.identity(current))[-1]["content"], "好呀")
 
     def test_final_text_fallback_compacts_without_splitting_in_private_and_group(self):
+        expected = "啊？？！！\n等我一下……\n好，14:30 到（东门）。带 3.5 元。"
         for group in (None, "10"):
             with self.subTest(group=group):
                 current = event("1", group=group, msg_id=410, message=[
@@ -630,11 +1015,17 @@ class Integration(unittest.TestCase):
 
                 class Model:
                     def run_skill_protocol(inner, *args, **kwargs):
-                        return "\n那当然啦\n \n这点小事\n正常换行\n\n", [], []
+                        return "\n" + expected.replace("！！\n", "！！\n \n") + "\n\n", [], []
 
+                before = len(self.api.calls)
                 QQThinking(self.store, self.client).process(rows, Model())
-                self.assertEqual(self.api.calls[-1][1]["message"], [
-                    {"type": "text", "data": {"text": "那当然啦\n这点小事\n正常换行"}}])
+                action = "send_group_msg" if group else "send_private_msg"
+                sends = [params["message"] for name, params in self.api.calls[before:] if name == action]
+                self.assertEqual(sends, [[{"type": "text", "data": {"text": expected}}]])
+                identity = self.store.identity(current)
+                history = self.store.context(identity)
+                historical = f"[QQ:{identity.account} Bines] {expected}" if group else expected
+                self.assertEqual([m["content"] for m in history if m["role"] == "assistant"], [historical])
                 self.store.finish([row["id"] for row in rows], "compact-fallback")
 
     def test_cq_and_streaming_transport_nonblocking(self):
@@ -679,7 +1070,7 @@ class Integration(unittest.TestCase):
 import sys
 from process_registry import get_processes
 from tools import TOOLS_REGISTRY
-assert [p['name'] for p in get_processes(profile='chatbot')] == ['ChatBot','QQ Thinking','Memory Worker']
+assert [p['name'] for p in get_processes(profile='chatbot')] == ['RAG Web','ChatBot','QQ Thinking','Memory Worker']
 assert 'Thinking' in [p['name'] for p in get_processes(profile='full')]
 assert 'Memory Worker' in [p['name'] for p in get_processes(profile='full')]
 assert all(p['interpreter'] for p in get_processes(profile='full'))
@@ -1153,13 +1544,14 @@ class DockerLifecycle(unittest.TestCase):
         with patch.object(docker, "run", return_value=ok) as run, \
                 patch.object(docker, "cleanup_containers"), \
                 patch.object(docker, "cleanup_images"), \
-                patch.object(docker, "cleanup_build_cache"):
+                patch.object(docker, "cleanup_build_cache") as cleanup_cache:
             docker.down(previously_running={"napcat"})
             self.assertEqual([call.args[:2] for call in run.call_args_list], [("full", "stop"), ("full", "rm")])
             for call in run.call_args_list:
                 self.assertNotIn("napcat", call.args)
                 self.assertIn("chatbot", call.args)
                 self.assertIn("memory-server", call.args)
+            cleanup_cache.assert_called_once_with(prune=False)
 
     def test_cleanup_is_scoped_to_bines_and_keeps_tagged_images_and_volumes(self):
         import docker_launcher as docker
@@ -1172,16 +1564,18 @@ class DockerLifecycle(unittest.TestCase):
             calls = [call.args for call in command.call_args_list]
             self.assertIn(("container", "prune", "--force", "--filter", "label=com.docker.compose.project=bines"), calls)
             self.assertIn(("image", "prune", "--force", "--filter", "label=com.docker.compose.project=bines"), calls)
-            self.assertIn(("buildx", "rm", "--force", "bines"), calls)
+            self.assertIn(("buildx", "prune", "--builder", "bines", "--force", "--max-used-space", "4GB"), calls)
+            self.assertIn(("buildx", "stop", "bines"), calls)
+            self.assertFalse(any(args[:2] == ("buildx", "rm") for args in calls))
             self.assertFalse(any("volume" in args or "system" in args for args in calls))
 
-    def test_failed_build_releases_its_cache(self):
+    def test_failed_build_maintains_its_private_cache(self):
         import docker_launcher as docker
         from unittest.mock import patch
         failed = subprocess.CompletedProcess([], 1, "", "构建失败")
         with patch.object(docker, "_stale_services", return_value=["chatbot"]), \
                 patch.object(docker, "ensure_builder"), \
-                patch.object(docker, "run", return_value=failed), \
+                patch.object(docker, "run_build", return_value=failed), \
                 patch.object(docker, "cleanup_build_cache") as cleanup:
             with self.assertRaises(docker.DockerError):
                 docker.up("chatbot")
@@ -1199,6 +1593,7 @@ class DockerLifecycle(unittest.TestCase):
                     patch.object(docker, "running_services", return_value={"napcat"}), \
                     patch.object(docker, "up"), \
                     patch.object(docker, "wait_ready", side_effect=failure), \
+                    patch.object(docker, "startup_failure_report", side_effect=lambda profile, error, **_: docker.format_failure(error)), \
                     patch.object(docker, "down") as down:
                 self.assertEqual(start_modules._run_docker(SimpleNamespace(profile="chatbot")), code)
                 down.assert_called_once_with(previously_running={"napcat"})

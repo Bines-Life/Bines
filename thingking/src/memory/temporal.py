@@ -78,6 +78,9 @@ _SCHEMA = (
     )""",
     """CREATE INDEX IF NOT EXISTS idx_temporal_retractions_boundary
         ON temporal_retractions(scope, fact_key, valid_from)""",
+    """CREATE TABLE IF NOT EXISTS temporal_fact_key_aliases (
+        scope TEXT NOT NULL, subject TEXT NOT NULL, prior_scope TEXT NOT NULL, prior_subject TEXT NOT NULL,
+        PRIMARY KEY(scope,subject,prior_scope,prior_subject))""",
 )
 
 
@@ -126,7 +129,7 @@ def _source_visible(alias: str) -> str:
 
 
 _FACT_VISIBLE = (
-    "m.deleted = 0 AND m.scope = f.scope "
+    "m.deleted = 0 AND m.scope = f.scope AND json_extract(m.meta,'$.repair_pending') IS NULL "
     "AND NOT EXISTS (SELECT 1 FROM temporal_retractions r WHERE r.scope = m.scope "
     "AND (r.source_ref = m.id OR r.source_ref = m.source_ref)) AND " + _source_visible("f")
 )
@@ -165,7 +168,22 @@ class TemporalStore:
     def _as_of(self, value: Optional[float]) -> float:
         return _timestamp(self.repo.clock() if value is None else value, "as_of")
 
-    def _check_source(self, scope: str, source_ref: Optional[str]) -> Optional[str]:
+    def _group_snapshot_receipt(self, memory_id, source_ref, scope):
+        # Standalone TemporalStore instances do not own the service's experience table.
+        conn = self.repo.conn
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='experiences'").fetchone():
+            return False
+        receipt = conn.execute(
+            "SELECT 1 FROM experiences e JOIN memories m ON m.id=e.memory_id AND e.scope=m.scope "
+            "WHERE m.id=? AND e.source_ref=? AND json_extract(m.meta,'$.group_state_scope')=? "
+            "AND json_extract(e.record,'$.category')='turn' AND json_extract(e.record,'$.autonomous')=1 "
+            "AND NOT EXISTS(SELECT 1 FROM temporal_retractions r WHERE r.scope=e.scope "
+            "AND r.source_ref IN (e.source_ref,m.id))",
+            (memory_id, source_ref, scope),
+        ).fetchone()
+        return receipt is not None
+
+    def _check_source(self, scope: str, source_ref: Optional[str], *, state_snapshot=False) -> Optional[str]:
         if source_ref is None:
             return None
         _text(source_ref, "source_ref")
@@ -182,7 +200,14 @@ class TemporalStore:
         if not rows:
             return None
         source = rows[0]
-        if source["scope"] != scope or source["deleted"]:
+        if source["deleted"]:
+            raise ValueError("source memory must be active in the same scope")
+        if source["scope"] != scope:
+            member_snapshot = state_snapshot and scope.startswith(source["scope"] + ":user:")
+            if member_snapshot and self._group_snapshot_receipt(source["id"], source_ref, scope):
+                # The member snapshot follows its turn ref, without making the
+                # group memory itself a source visible inside the member scope.
+                return None
             raise ValueError("source memory must be active in the same scope")
         if self.repo.conn.execute(
             "SELECT 1 FROM temporal_retractions WHERE scope = ? AND source_ref IN (?, ?)",
@@ -210,7 +235,7 @@ class TemporalStore:
         recorded_at = _timestamp(recorded_at, "recorded_at")
         effective_at = recorded_at if effective_at is None else _timestamp(effective_at, "effective_at")
         with self.repo.transaction() as conn:
-            source_memory_id = self._check_source(scope, source_ref)
+            source_memory_id = self._check_source(scope, source_ref, state_snapshot=True)
             old = conn.execute(
                 "SELECT * FROM state_history WHERE scope = ? AND version = ?", (scope, version),
             ).fetchone()
@@ -287,17 +312,11 @@ class TemporalStore:
                 (*key, valid_from),
             ).fetchone():
                 raise StateConflict("fact key already has a version at valid_from")
-            next_row = conn.execute(
-                "SELECT MIN(valid_from) AS boundary FROM ("
-                "SELECT valid_from FROM fact_versions WHERE scope = ? AND subject = ? AND predicate = ? "
-                "AND valid_from > ? UNION ALL "
-                "SELECT valid_from FROM temporal_retractions WHERE scope = ? AND fact_key = ? AND valid_from > ?)",
-                (*key, valid_from, scope, _fact_key(*key), valid_from),
-            ).fetchone()
+            boundary = self._next_boundary(*key, valid_from)
             conn.execute(
                 "INSERT INTO fact_versions(memory_id, scope, subject, predicate, value, valid_from, valid_to, "
                 "recorded_at, source_memory_id, source_ref) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (memory_id, *key, encoded, valid_from, next_row["boundary"],
+                (memory_id, *key, encoded, valid_from, boundary,
                  _timestamp(self.repo.clock(), "recorded_at"), source_memory_id, source_ref),
             )
             # Never extend a predecessor across a gap left by a retraction.
@@ -307,6 +326,33 @@ class TemporalStore:
                 (valid_from, *key, valid_from, valid_from),
             )
         return True
+
+    def _next_boundary(self, scope, subject, predicate, valid_from):
+        keys = {_fact_key(scope, subject, predicate)}
+        for row in self.repo.conn.execute("SELECT prior_scope,prior_subject FROM temporal_fact_key_aliases "
+                                           "WHERE scope=? AND subject=?", (scope, subject)):
+            keys.add(_fact_key(row[0], row[1], predicate))
+        marks = ",".join("?" for _ in keys)
+        return self.repo.conn.execute(
+            "SELECT MIN(valid_from) FROM (SELECT valid_from FROM fact_versions "
+            "WHERE scope=? AND subject=? AND predicate=? AND valid_from>? UNION ALL "
+            f"SELECT valid_from FROM temporal_retractions WHERE scope=? AND fact_key IN ({marks}) AND valid_from>?)",
+            (scope, subject, predicate, valid_from, scope, *sorted(keys), valid_from)).fetchone()[0]
+
+    def migrate_fact_key(self, old_scope, old_subject, new_scope, new_subject):
+        aliases = {(old_scope, old_subject)}
+        aliases.update(tuple(r) for r in self.repo.conn.execute(
+            "SELECT prior_scope,prior_subject FROM temporal_fact_key_aliases WHERE scope=? AND subject=?",
+            (old_scope, old_subject)))
+        self.repo.conn.executemany("INSERT OR IGNORE INTO temporal_fact_key_aliases VALUES(?,?,?,?)",
+                                  [(new_scope, new_subject, *alias) for alias in aliases])
+
+    def rebuild_fact_intervals(self, scopes):
+        for scope in set(scopes):
+            rows = self.repo.conn.execute("SELECT * FROM fact_versions WHERE scope=?", (scope,)).fetchall()
+            for row in rows:
+                boundary = self._next_boundary(scope, row["subject"], row["predicate"], row["valid_from"])
+                self.repo.conn.execute("UPDATE fact_versions SET valid_to=? WHERE memory_id=?", (boundary, row["memory_id"]))
 
     def visible_memory_ids(
         self, memory_ids: Sequence[str], as_of: Optional[float] = None, include_history: bool = False,
@@ -337,6 +383,25 @@ class TemporalStore:
             visible.update(row["id"] for row in rows)
         return [memory_id for memory_id in ids if memory_id in visible]
 
+    def describe_memory_ids(self, memory_ids: Sequence[str], as_of: Optional[float] = None) -> Dict[str, Dict[str, Any]]:
+        """Describe pre-authorized candidates without turning old facts into current ones."""
+        when = self._as_of(as_of)
+        ids = list(dict.fromkeys(memory_ids))
+        visible = set(self.visible_memory_ids(ids, as_of=when))
+        result = {}
+        for offset in range(0, len(ids), 400):
+            chunk = ids[offset:offset + 400]
+            marks = ",".join("?" for _ in chunk)
+            for row in self.repo.conn.execute(
+                f"SELECT m.id,m.created_at,m.meta,f.valid_from,f.valid_to FROM memories m "
+                f"LEFT JOIN fact_versions f ON f.memory_id=m.id WHERE m.id IN ({marks})", chunk,
+            ):
+                meta = json.loads(row["meta"] or "{}")
+                result[row["id"]] = {"valid_from": row["valid_from"] if row["valid_from"] is not None else row["created_at"],
+                                     "valid_to": row["valid_to"], "as_of": when,
+                                     "is_current": row["id"] in visible and not meta.get("repair_pending")}
+        return result
+
     def facts(
         self, scope: str, subject: Optional[str] = None, predicate: Optional[str] = None,
         as_of: Optional[float] = None, limit: int = 20,
@@ -358,7 +423,24 @@ class TemporalStore:
         rows = self.repo.conn.execute(
             sql + " ORDER BY f.valid_from DESC, f.memory_id LIMIT ?", (*params, _limit(limit)),
         ).fetchall()
-        return [{**dict(row), "value": json.loads(row["value"])} for row in rows]
+        result = []
+        corrections = getattr(self.repo, "corrections", None)
+        for row in rows:
+            value = json.loads(row["value"])
+            node = self.repo.associations.for_memory(row["memory_id"]) if corrections else None
+            history = corrections.inherited_facts(node) if node else []
+            suppressed = False
+            for correction in history:
+                if isinstance(value, str):
+                    if correction["quote"] in value:
+                        value = value.replace(correction["quote"], correction["replacement"])
+                    elif value and value in correction["quote"]:
+                        suppressed = True  # Partial sentence corrections cannot infer a scalar value.
+                elif str(value) in correction["quote"] or correction["quote"] in json.dumps(value, ensure_ascii=False):
+                    suppressed = True
+            if not suppressed:
+                result.append({**dict(row), "value": value, **({"corrections": history} if history else {})})
+        return result
 
     def delete_memory(self, memory_id: str) -> bool:
         """Purge a memory's facts and linked descendants, without reviving old facts.

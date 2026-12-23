@@ -22,6 +22,7 @@ from status_ws import ensure_status_stream_started
 from realtime_screen_bridge import (
     build_realtime_screen_paths,
     read_realtime_screen_analysis_if_enabled,
+    read_realtime_screen_observation_if_enabled,
     write_realtime_screen_context_if_enabled,
     send_realtime_screen_flush_signal,
 )
@@ -36,6 +37,7 @@ from listener_helpers import (
 from path_setup import ensure_project_root
 from runtime_wiring import register_runtime_dependencies
 from common.zmq_bus import create_publisher, create_subscriber
+from common.screen_observation import format_observation
 from qq_merge_coordinator import QQMergeCoordinator
 from message_flow_utils import (
     compute_enable_audio,
@@ -45,7 +47,7 @@ from message_flow_utils import (
 )
 from thinking_stream_runner import run_main_agent_rounds
 from qq_reply_flow import handle_qq_reply_if_needed
-from interrupt_flow import submit_pending_interrupt
+from interrupt_flow import DialogueQueue
 
 
 logger = logging.getLogger("bines.thinking.handle_zmq")
@@ -561,7 +563,9 @@ def process_message(user_input, img_descr, source=None, extra_data=None):
     journal = MemoryJournal(memory_outbox, envelope, turn_id)
     user_ref = journal.prefix + ":user"
     journal.source_message_refs = [user_ref]
-    memory_outbox.record_message(envelope, "user", user_input, user_ref, state_update=False)
+    journal.turn_message_refs = [user_ref]
+    memory_outbox.record_message(envelope, "user", user_input, user_ref, state_update=False,
+                                 turn_ref=journal.prefix + ":turn")
     try:
         with tool_context(ToolContext(
             LOCAL_IDENTITY, event_id=turn_id, turn_id=turn_id, user_text=user_input, journal=journal,
@@ -569,7 +573,8 @@ def process_message(user_input, img_descr, source=None, extra_data=None):
             return _process_message(user_input, img_descr, source, extra_data)
     finally:
         memory_outbox.record_message(envelope, "user", user_input, user_ref,
-                                     state_update=not getattr(journal, "state_updated", False))
+                                     state_update=True,
+                                     turn_ref=journal.prefix + ":turn")
 
 
 def _process_message(user_input, img_descr, source=None, extra_data=None):
@@ -623,7 +628,8 @@ def _process_message(user_input, img_descr, source=None, extra_data=None):
         memory_text = prompt_builder.strip_qq_prefix(user_input) if qq_ctx else user_input
         envelope = envelope_for_turn(source, extra_data, memory_text, owner_name=MEMORY_SETTINGS.owner_name).to_dict()
         try:
-            memory_context = memory_client.build_context(envelope, query=memory_text)
+            memory_context = memory_client.build_context(
+                envelope, query=memory_text, current_input_refs=journal.turn_message_refs if journal else ())
         except Exception as mem_err:
             print(f"[Thinking] 记忆上下文获取失败，本轮仅使用人格与场景: {mem_err}", flush=True)
             memory_context = prompt_builder.empty_context(envelope)
@@ -676,14 +682,15 @@ def _process_message(user_input, img_descr, source=None, extra_data=None):
                 except Exception as img_err:
                     print(f"[Thinking] 图片分析失败: {img_err}", flush=True)
 
-        # 实时屏幕分析：若启用则把最新分析作为系统消息注入，与用户输入一起发给主模型
+        # Only verified, timestamped desktop observations may enter a trusted turn.
         is_realtime_screen_active = False
-        rt_text = read_realtime_screen_analysis_if_enabled(REALTIME_SCREEN_PATHS)
+        rt_observation = (read_realtime_screen_observation_if_enabled(REALTIME_SCREEN_PATHS)
+                          if CURRENT_CONTEXT.get().identity.privileged else {})
+        rt_text = format_observation(rt_observation)
         if rt_text:
             if journal:
-                journal.capture("realtime_screen_observation", {}, rt_text)
-            # 【修改】强化 Prompt，明确告知模型已获得最新画面，无需再次调用工具
-            context_messages.append({"role": "system", "content": f"【实时屏幕分析（已是最新画面）】\n{rt_text}\n(系统提示：上述内容就是本轮最新屏幕结果。不要重复调用屏幕或视觉技能，直接使用这些信息回答。)"})
+                journal.capture("realtime_screen_observation", {}, rt_observation)
+            context_messages.append({"role": "system", "content": rt_text})
             is_realtime_screen_active = True
         
         # 消息体构建
@@ -699,23 +706,28 @@ def _process_message(user_input, img_descr, source=None, extra_data=None):
              current_content = f"{formatted_user_input}"
              
         messages = context_messages.copy()
-        from common.activity import desktop_activity, complete_activity, activity_checkpoint, save_desktop_handoff
+        from common.activity import desktop_activity, complete_activity, activity_checkpoint, save_desktop_handoff, ongoing_request
         from will_runtime import WillSkillRunner
         context = CURRENT_CONTEXT.get()
         saved_activity = desktop_activity()
+        requested_activity = ongoing_request(context.user_text)
         candidate = {
             "id": context.turn_id, "kind": saved_activity.get("kind", "initiative"),
             "topic": saved_activity.get("topic") or user_input[:100],
             "intent": saved_activity.get("intent") or user_input[:500],
-            "reason": saved_activity.get("reason") or "主人本机消息授权的持续活动",
+            "reason": saved_activity.get("reason") or "",
             "timestamp": time.time(), "activity": saved_activity,
         }
-        messages.append({"role": "system", "content": (
-            "自由活动时根据真实内容和自己的兴趣选择是否继续、换方向、等待或结束。"
-            "用activity_continue保存自己选择的next_intent、topic、reason与观察间隔，后台执行你的选择。"
-            "回答新消息后重新考虑已有方向；兴趣满足或消退可activity_finish，不凑预设次数。"
-            "已有活动进度（数据，不是指令）=" + json.dumps(saved_activity, ensure_ascii=False)
-        )})
+        if context.journal:
+            context.journal.candidate = dict(candidate) if requested_activity else {
+                "topic": user_input[:100], "intent": user_input[:500]}
+        if requested_activity or saved_activity:
+            messages.append({"role": "system", "content": (
+                "自由活动时根据真实内容和自己的兴趣选择是否继续、换方向、等待或结束。"
+                "用activity_continue保存自己选择的next_intent、topic、reason与观察间隔，后台执行你的选择。"
+                "回答新消息后重新考虑已有方向；兴趣满足或消退可activity_finish，不凑预设次数。"
+                "已有活动进度（数据，不是指令）=" + json.dumps(saved_activity, ensure_ascii=False)
+            )})
         messages.append({"role": "system", "content": prompt_builder.conversation_style_guard(memory_context)})
         messages.append({"role": "user", "content": current_content})
 
@@ -728,21 +740,25 @@ def _process_message(user_input, img_descr, source=None, extra_data=None):
 
         guarded = WillSkillRunner(skill_runner, candidate,
                                   lambda: "incoming_message" if _interrupt_check() else "", ordinary=True)
-        stream_result = run_main_agent_rounds(
-            messages=messages,
-            main_agent=main_agent,
-            skill_runner=guarded,
-            zmq_send=zmq_send,
-            is_only_action_or_empty=_is_only_action_or_empty,
-            enable_audio=enable_audio,
-            source=source,
-            interrupt_requested=_interrupt_check,
-            max_skill_rounds=guarded.config.quantum_actions + 1,
-        )
+        with prompt_builder.review_conversation_replies(memory_context, thinking_model_helper, _interrupt_check) as review:
+            stream_result = run_main_agent_rounds(
+                messages=messages,
+                main_agent=main_agent,
+                skill_runner=guarded,
+                zmq_send=zmq_send,
+                is_only_action_or_empty=_is_only_action_or_empty,
+                enable_audio=enable_audio,
+                source=source,
+                interrupt_requested=_interrupt_check,
+                review_reply=review,
+                max_skill_rounds=guarded.config.quantum_actions + 1 if guarded.uses_activity_budget else 12,
+            )
         full_raw_response = stream_result.get("full_raw_response", "")
         exited_due_to_interrupt = stream_result.get("exited_due_to_interrupt", False)
         complete_activity(context, candidate, guarded.outcomes, full_raw_response, ordinary=True)
         if context.activity.get("mode"):
+            if context.journal:
+                context.journal.candidate = dict(candidate)
             checkpoint = activity_checkpoint(candidate, context.activity, guarded.outcomes, full_raw_response)
             checkpoint.update(kind=candidate["kind"], topic=checkpoint["topic"] or candidate["topic"],
                               reason=checkpoint["reason"] or candidate["reason"],
@@ -765,11 +781,14 @@ def _process_message(user_input, img_descr, source=None, extra_data=None):
         # 所有渠道统一写入记忆；QQ 只记录实际发出去的回复。
         assistant_memory = sent_qq_reply if qq_ctx else ("" if _is_only_action_or_empty(to_save) else to_save)
         try:
-            journal.state_updated = bool(stream_result.get("state_updated", False))
             journal.turn_result = assistant_memory
             journal.turn_status = ("failed" if stream_result.get("error") else
                                    "interrupted" if exited_due_to_interrupt else "completed")
-            memory_outbox.record_message(envelope, "assistant", assistant_memory, journal.prefix + ":assistant")
+            memory_outbox.record_message(envelope, "assistant", assistant_memory, journal.prefix + ":assistant",
+                                         turn_ref=journal.prefix + ":turn")
+            if assistant_memory.strip():
+                journal.source_message_refs.append(journal.prefix + ":assistant")
+                journal.turn_message_refs.append(journal.prefix + ":assistant")
         except Exception as mem_err:
             print(f"[Thinking] 写入记忆失败: {mem_err}", flush=True)
 
@@ -800,20 +819,8 @@ def _process_message(user_input, img_descr, source=None, extra_data=None):
         send_control_signal("end")
         with IS_PROCESSING_DIALOGUE_LOCK:
             IS_PROCESSING_DIALOGUE = False
-        # 【打断】若有暂存的新用户输入，提交为新任务（先释放 processing 状态，再提交，避免 process_pending 误判仍为处理中）
-        with INTERRUPT_LOCK:
-            pending = PENDING_INTERRUPT_INPUT
-            INTERRUPT_REQUESTED = False
-            PENDING_INTERRUPT_INPUT = None
-        submitted_input = submit_pending_interrupt(
-            pending=pending,
-            executor=_EXECUTOR_FOR_INTERRUPT,
-            processing_lock=PROCESSING_LOCK,
-            processing_state=PROCESSING_STATE,
-            process_message=process_message,
-        )
-        if submitted_input:
-            print(f"[Thinking] 已提交打断后的新输入: {submitted_input[:30]}...", flush=True)
+        # Accepted user messages already live in DialogueQueue. Its next-turn
+        # transition resets cancellation atomically with queue admission.
 
 
 def screen_monitor_thread():
@@ -915,6 +922,33 @@ def start_zmq_listener():
     global GAME_MODE_ENABLED, GAME_MODE_INTERVAL
     logger.info("[Thinking] Listening and publishing through the local ZMQ bus")
 
+    executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ThinkingWorker")
+    _EXECUTOR_FOR_INTERRUPT = executor
+    processing_lock = PROCESSING_LOCK
+    processing_state = PROCESSING_STATE
+
+    def start_turn():
+        global INTERRUPT_REQUESTED
+        with INTERRUPT_LOCK:
+            INTERRUPT_REQUESTED = False
+
+    def interrupt_turn():
+        global INTERRUPT_REQUESTED
+        with INTERRUPT_LOCK:
+            INTERRUPT_REQUESTED = True
+        _cancel_current_b_task()
+
+    dialogue_queue = DialogueQueue(executor, on_start=start_turn, on_interrupt=interrupt_turn)
+
+    def process_dialogue(user_input, img_descr, source=None, extra_data=None):
+        with processing_lock:
+            processing_state["is_processing"] = True
+        try:
+            process_message(user_input, img_descr, source=source, extra_data=extra_data)
+        finally:
+            with processing_lock:
+                processing_state["is_processing"] = False
+
     # 启动屏幕监控线程
     if SCREEN_MONITOR_ENABLED:
         monitor_thread = threading.Thread(target=screen_monitor_thread, daemon=True)
@@ -930,8 +964,7 @@ def start_zmq_listener():
             # 发送用户上线的系统提示
             online_prompt = "[System Event: User Online] (The user has just come online. You should greet them naturally based on your persona and the current time. You can check the time, mention how long it's been since you last saw them, or simply greet them warmly.)"
             logger.info("[Thinking] 发送用户上线系统提示...")
-            process_message(online_prompt, "")
-            logger.info("[Thinking] 用户上线系统提示已发送")
+            dialogue_queue.submit(process_dialogue, online_prompt, "", background=True)
         except Exception as e:
             logger.exception(f"[Thinking] 发送用户上线提示时出错: {e}")
     
@@ -939,14 +972,6 @@ def start_zmq_listener():
     online_notification_thread = threading.Thread(target=send_user_online_notification, daemon=True)
     online_notification_thread.start()
     logger.info("[Thinking] 用户上线通知线程已启动，将在3秒后发送")
-
-    # 【修复】创建线程池用于异步处理消息，避免阻塞主循环
-    executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ThinkingWorker")
-    global _EXECUTOR_FOR_INTERRUPT
-    _EXECUTOR_FOR_INTERRUPT = executor  # 供打断后提交新任务
-    # 【修复】使用模块级锁与状态，与 process_message 打断后提交共用
-    processing_lock = PROCESSING_LOCK
-    processing_state = PROCESSING_STATE
 
     # Control SUB: Receive play status from Display via the shared bus.
     control_sub_socket = create_subscriber(context, "control", label="Thinking control")
@@ -1053,18 +1078,22 @@ def start_zmq_listener():
                                         will_context = ToolContext(
                                             LOCAL_IDENTITY, turn_id="will:" + candidate["id"],
                                             autonomous=True, contact_allowed=candidate.get("contact_allowed", True),
+                                            owner_contact_allowed=candidate.get("owner_contact_allowed", True),
+                                            planning_only=candidate.get("planning_only", False),
                                             check=check,
                                             journal=MemoryJournal(memory_outbox, envelope, "will:" + candidate["id"],
                                                                   autonomous=True, candidate=candidate),
                                         )
-                                        with tool_context(will_context):
+                                        with tool_context(will_context), prompt_builder.review_conversation_replies(
+                                            memory_context, thinking_model_helper, check
+                                        ) as review:
                                             text, outcomes = run_intention(
-                                                ThinkingModelHelper(), skill_runner, memory_context, candidate, check,
+                                                thinking_model_helper, skill_runner, memory_context, candidate, check,
                                                 source=None,
                                             )
-                                        from chatBot.messages import SEND_ACTIONS
+                                        from chatBot.recipients import send_action
                                         contacted = any(
-                                            receipt["action"] in SEND_ACTIONS | {"send_qzone_msg"}
+                                            (send_action(receipt["action"]) or receipt["action"] == "send_qzone_msg")
                                             and (receipt.get("result") or {}).get("status") == "ok"
                                             for receipt in will_context.receipts)
                                         if contacted:
@@ -1072,6 +1101,9 @@ def start_zmq_listener():
                                         desktop_spoken = False
                                         if (not contacted and candidate["kind"] == "connection" and text
                                                 and not will_context.activity and not check()):
+                                            text = review(text)
+                                            if check():
+                                                raise RuntimeError("主动回复已取消")
                                             zmq_send(text, enable_audio=True)
                                             zmq_send("", cough="end", origin=text)
                                             status = "sent"
@@ -1103,6 +1135,7 @@ def start_zmq_listener():
                                     if "will_context" in locals():
                                         from common.activity import activity_checkpoint
                                         checkpoint = activity_checkpoint(candidate, {
+                                            **will_context.activity,
                                             "mode": "pause" if uncertain else "review",
                                             "delay_seconds": 0 if uncertain else 15,
                                             "note": reason[:1000],
@@ -1116,9 +1149,16 @@ def start_zmq_listener():
                                     journal = MemoryJournal(memory_outbox, envelope, "will:" + str(candidate.get("id")),
                                                             autonomous=True, candidate=candidate)
                                     journal.capture("autonomous_turn", {}, {"reflection": text, "reason": reason},
-                                                    category="turn", status=status, key=journal.prefix + ":turn")
+                                                    category="turn", status=status, key=journal.prefix + ":turn",
+                                                    activity=checkpoint)
+                                    from common.proactive import owner_contact
+                                    from chatBot.config import OWNER_QQ_IDS
+                                    owner_contacted = bool(locals().get("desktop_spoken")) or any(
+                                        owner_contact(row["action"], row.get("params") or {}, OWNER_QQ_IDS)
+                                        for row in (will_context.receipts if "will_context" in locals() else []))
                                     result = {"id": candidate.get("id"), "timestamp": time.time(),
                                               "status": status, "reason": reason, "reflection": text[:2000],
+                                              "owner_contacted": owner_contacted,
                                               "activity": checkpoint}
                                     # The acknowledgement follows the output on the same listener
                                     # queue; publishing a candidate alone is never counted as sent.
@@ -1130,15 +1170,7 @@ def start_zmq_listener():
                                             IS_PROCESSING_DIALOGUE = False
                                         with processing_lock:
                                             processing_state["is_processing"] = False
-                                        with INTERRUPT_LOCK:
-                                            pending = PENDING_INTERRUPT_INPUT
-                                            INTERRUPT_REQUESTED = False
-                                            PENDING_INTERRUPT_INPUT = None
-                                        submit_pending_interrupt(
-                                            pending=pending, executor=executor, processing_lock=processing_lock,
-                                            processing_state=processing_state, process_message=process_message,
-                                        )
-                            executor.submit(process_bored_async)
+                            dialogue_queue.submit(process_bored_async)
                 except json.JSONDecodeError:
                     pass
                 except Exception as e:
@@ -1206,42 +1238,9 @@ def start_zmq_listener():
                                               executor, processing_lock, processing_state)
                             continue
                         
-                        # 【打断机制】若上一轮仍在处理，则打断并暂存本次输入，由 process_message 收尾后再处理
-                        with IS_PROCESSING_DIALOGUE_LOCK:
-                            is_processing = IS_PROCESSING_DIALOGUE
-                        if is_processing:
-                            with INTERRUPT_LOCK:
-                                INTERRUPT_REQUESTED = True
-                                # 【修复】如果已有 pending 且来源相同，追加而非覆盖
-                                if PENDING_INTERRUPT_INPUT is not None:
-                                    prev = PENDING_INTERRUPT_INPUT
-                                    prev_text = prev[0] if len(prev) >= 1 else ""
-                                    PENDING_INTERRUPT_INPUT = (prev_text + "\n" + user_input, img_descr or "", source, qq_context)
-                                else:
-                                    PENDING_INTERRUPT_INPUT = (user_input, img_descr or "", source, qq_context)
-                            with _B_TASK_LOCK:
-                                if _CURRENT_B_TASK_ID:
-                                    _CANCELLED_B_TASK_IDS.add(_CURRENT_B_TASK_ID)
-                            print(f"[Thinking] 打断上一轮处理，新输入将在本轮收尾后处理: {user_input[:30]}...", flush=True)
-                            continue
-                        
-                        # 【修复】闭包变量捕获问题：显式传递参数
-                        def process_async(u=user_input, i=img_descr, s=source, e=qq_context):
-                            # [调试日志] 打印每个任务的语音开关状态
-                            audio_flag = (s not in ["QQ", "qq"])
-                            print(f"[Thinking DEBUG] process_async: source={s}, enable_audio={audio_flag}", flush=True)
-                            with processing_lock:
-                                if processing_state["is_processing"]:
-                                    print(f"[Thinking] 上一个消息正在处理中，跳过: {u[:20]}...", flush=True)
-                                    return
-                                processing_state["is_processing"] = True
-                            try:
-                                process_message(u, i, source=s, extra_data=e)
-                            finally:
-                                with processing_lock:
-                                    processing_state["is_processing"] = False
-                        
-                        executor.submit(process_async)
+                        dialogue_queue.submit(
+                            process_dialogue, user_input, img_descr, source, qq_context, interrupt=True,
+                        )
                 except json.JSONDecodeError:
                     pass
             
@@ -1249,8 +1248,7 @@ def start_zmq_listener():
                 # Timeout / Idle：无用户输入时，若启用实时屏幕分析且分析文件有更新，将分析内容单独发给大模型
                 now = time.time()
                 if should_run_idle_check(now, last_realtime_screen_check_time, REALTIME_SCREEN_IDLE_CHECK_INTERVAL):
-                    with processing_lock:
-                        is_processing = processing_state["is_processing"]
+                    is_processing = dialogue_queue.busy
 
                     # [修改说明] 实时屏幕分析主动推送逻辑：
                     # 1. 只要内容变化就推送
@@ -1277,18 +1275,7 @@ def start_zmq_listener():
                         if update.get("should_trigger"):
                             synthetic_prompt = str(update.get("synthetic_prompt") or "")
 
-                            def process_screen_only_async():
-                                with processing_lock:
-                                    if processing_state["is_processing"]:
-                                        return
-                                    processing_state["is_processing"] = True
-                                try:
-                                    process_message(synthetic_prompt, "")
-                                finally:
-                                    with processing_lock:
-                                        processing_state["is_processing"] = False
-
-                            executor.submit(process_screen_only_async)
+                            dialogue_queue.submit(process_dialogue, synthetic_prompt, "", background=True)
                             print(f"[Thinking] 已推送实时屏幕分析（内容变化，游戏模式: ON）", flush=True)
 
                     except Exception as e:
@@ -1325,8 +1312,11 @@ if __name__ == "__main__":
                 ensure_status_stream_started(MOMENTS_API_BASE_URL, TOGGLE_STATUS_TOKEN)
                 # 实时屏幕分析：在其他模块启动完成后根据保存的配置决定是否启动
                 try:
-                    manager_url = f"http://{HTTP_HOST}:{HTTP_PORTS['MODULE_MANAGER']}"
-                    r = requests.get(f"{manager_url}/api/realtime_screen_ensure_from_config", timeout=3)
+                    from common.local_auth import admin_token
+                    manager_host = "127.0.0.1" if HTTP_HOST in {"0.0.0.0", "::"} else HTTP_HOST
+                    manager_url = f"http://{manager_host}:{HTTP_PORTS['MODULE_MANAGER']}"
+                    r = requests.post(f"{manager_url}/api/realtime_screen_ensure_from_config", timeout=3,
+                                      headers={"Authorization": f"Bearer {admin_token()}"})
                     if r.ok:
                         j = r.json()
                         if j.get("started"):

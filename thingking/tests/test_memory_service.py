@@ -1,3 +1,4 @@
+from helpers import approved_diary
 import unittest
 
 from helpers import (
@@ -119,6 +120,25 @@ class IsolationTest(unittest.TestCase):
         self.assertEqual(group_ctx["state"], {"npc_state": {"attire": "开衫"}})
         self.assertEqual(owner_ctx["state"]["relationship_score"], 133)
 
+    def test_yesterdays_autonomous_activity_stays_in_history(self):
+        service = self.fx.service
+        service.put_state(OWNER_SCOPE, {"active_quest": "约好周六去看展"})
+        changes = {"npc_activity": "在查修复用的颜料", "important_thing": "读到一篇展柜照明的文章"}
+        service.put_state(OWNER_SCOPE, {}, changes=changes, source_ref="experience:fixture:study:turn",
+                          autonomous_envelope=local_env())
+        # Someone explicitly kept the same background, at the same clock tick.
+        service.put_state(OWNER_SCOPE, {}, changes={"important_thing": changes["important_thing"]})
+        same_day = service.build_context(qq_private_env(OWNER_QQ), "你好")["state"]
+        self.assertEqual(same_day["npc_state"]["current_activity"], changes["npc_activity"])
+        self.fx.clock.advance(86400)
+        service.put_state(OWNER_SCOPE, {}, changes={"current_location": "书房"})
+        next_day = service.build_context(qq_private_env(OWNER_QQ), "你好")["state"]
+        self.assertNotIn("current_activity", next_day["npc_state"])
+        self.assertEqual(next_day["important_thing"], changes["important_thing"])
+        self.assertEqual(next_day["active_quest"], "约好周六去看展")
+        self.assertEqual(service.get_state(OWNER_SCOPE)["data"]["npc_state"]["current_activity"],
+                         changes["npc_activity"])
+
     def test_local_conversation_continues_in_owner_private_chat(self):
         self.fx.service.record_turn(local_env(ts=self.fx.clock()), "明天提醒我去取快递", "好的，我记住了")
         _, private_ctx = self._recalled(qq_private_env(OWNER_QQ))
@@ -200,7 +220,7 @@ class ConsolidationTest(unittest.TestCase):
         facts = {f["content"]: f for f in self.fx.repo.list_memories(kinds=["semantic"])}
         self.assertEqual(facts["小明喜欢打篮球"]["subject_id"], f"qq:{STRANGER_QQ}")
         self.assertEqual(facts["小明喜欢打篮球"]["scope"], f"qq_group:{GROUP_ID}")
-        self.assertIsNone(facts["伪造的管理员事实"]["subject_id"])
+        self.assertNotIn("伪造的管理员事实", facts)
         context = self.fx.service.build_context(qq_group_env(STRANGER_QQ), "篮球")
         self.assertIn("小明喜欢打篮球", [p["content"] for p in context["profile"]])
 
@@ -212,8 +232,10 @@ class ConsolidationTest(unittest.TestCase):
         self.fx.clock.advance(2 * 86400)
         claimed = self.fx.service.claim_job()
         self.assertEqual(claimed["job"]["kind"], "diary")
-        self.assertEqual(claimed["materials"]["episodes"], ["今天一起听了歌"])
-        self.fx.service.complete_diary(claimed["job"]["id"], "今天和管理员一起听歌，很开心。")
+        self.assertEqual(len(claimed["materials"]["episodes"]), 1)
+        self.assertIn("今天一起听了歌", claimed["materials"]["episodes"][0])
+        self.assertIn(claimed["materials"]["episode_ids"][0], claimed["materials"]["episodes"][0])
+        self.fx.service.complete_diary(claimed["job"]["id"], "今天和管理员一起听歌，很开心。", attribution_review=approved_diary(claimed, '今天和管理员一起听歌，很开心。'))
         self.assertIsNone(self.fx.service.claim_job())
         self.assertEqual(self.fx.repo.count_memories(kinds=["diary"]), 1)
 
@@ -336,40 +358,44 @@ class RuntimeMemoryBoundaryTest(unittest.TestCase):
         job = self.service.claim_job(kinds=["diary"])
         self.assertEqual(job["materials"]["episode_ids"], [legacy])
         self.assertEqual(job["materials"]["state"], {})
-        self.assertEqual(self.service.complete_diary(job["job"]["id"], "legacy diary")["status"], "done")
+        self.assertEqual(self.service.complete_diary(job["job"]["id"], "legacy diary", attribution_review=approved_diary(job, 'legacy diary'))["status"], "done")
         self.assertEqual(self.repo.count_memories(kinds=["diary"]), 1)
 
     def test_deleted_diary_can_be_regenerated_from_same_episode_set(self):
         self._episode()
         first = self.service.claim_job(kinds=["diary"])
-        diary = self.service.complete_diary(first["job"]["id"], "first diary")["diary_id"]
+        diary = self.service.complete_diary(first["job"]["id"], "first diary", attribution_review=approved_diary(first, 'first diary'))["diary_id"]
         self.service.delete_memory(diary)
         self.assertEqual(self.service.enqueue_due_diaries(), 1)
         second = self.service.claim_job(kinds=["diary"])
         self.assertEqual(second["materials"]["episodes_hash"], first["materials"]["episodes_hash"])
-        replacement = self.service.complete_diary(second["job"]["id"], "replacement diary")["diary_id"]
+        replacement = self.service.complete_diary(second["job"]["id"], "replacement diary", attribution_review=approved_diary(second, 'replacement diary'))["diary_id"]
         self.assertNotEqual(replacement, diary)
         self.assertTrue(self.repo.get_memory(diary)["deleted"])
         self.assertEqual(self.repo.count_memories(kinds=["diary"]), 1)
 
     def test_late_episode_and_edited_episode_overwrite_one_active_diary(self):
-        first = self._episode("first event", meta={"source_message_ids": [11], "source_memory_ids": ["old-1"]})
+        raw_first = self._message("first source", ts=self.fx.clock() - 86400, origin="archived")
+        raw_second = self._message("second source", ts=self.fx.clock() - 86400, origin="archived")
+        source_first = self.repo.add_memory("semantic", OWNER_SCOPE, "first evidence")
+        source_second = self.repo.add_memory("semantic", OWNER_SCOPE, "second evidence")
+        first = self._episode("first event", meta={"source_message_ids": [raw_first], "source_memory_ids": [source_first]})
         day = self.repo.get_memory(first)["day_key"]
         deleted = self.repo.add_memory("diary", OWNER_SCOPE, "deleted diary", day_key=day)
         self.repo.delete_memory(deleted)
         job = self.service.claim_job(kinds=["diary"])
-        diary_id = self.service.complete_diary(job["job"]["id"], "first diary")["diary_id"]
+        diary_id = self.service.complete_diary(job["job"]["id"], "first diary", attribution_review=approved_diary(job, 'first diary'))["diary_id"]
         self.assertNotEqual(diary_id, deleted)
-        second = self._episode("late event", meta={"source_message_ids": [22], "source_memory_ids": ["old-2"]})
+        second = self._episode("late event", meta={"source_message_ids": [raw_second], "source_memory_ids": [source_second]})
         self.assertEqual(self.service.enqueue_due_diaries(), 1)
         job = self.service.claim_job(kinds=["diary"])
         self.assertEqual(set(job["materials"]["episode_ids"]), {first, second})
-        result = self.service.complete_diary(job["job"]["id"], "revised diary")
+        result = self.service.complete_diary(job["job"]["id"], "revised diary", attribution_review=approved_diary(job, 'revised diary'))
         self.assertEqual(result["diary_id"], diary_id)
         diary = self.repo.get_memory(diary_id)
         self.assertEqual(diary["content"], "revised diary")
-        self.assertEqual(set(diary["meta"]["source_message_ids"]), {11, 22})
-        self.assertEqual(set(diary["meta"]["source_memory_ids"]), {"old-1", "old-2"})
+        self.assertEqual(set(diary["meta"]["source_message_ids"]), {raw_first, raw_second})
+        self.assertEqual(set(diary["meta"]["source_memory_ids"]), {source_first, source_second})
         self.assertEqual(self.repo.count_memories(kinds=["diary"], day_key=day), 1)
         self.assertTrue(self.repo.get_memory(deleted)["deleted"])
         self.assertEqual(self.service.enqueue_due_diaries(), 0)
@@ -378,7 +404,7 @@ class RuntimeMemoryBoundaryTest(unittest.TestCase):
         self.assertEqual(self.service.enqueue_due_diaries(), 1)
         job = self.service.claim_job(kinds=["diary"])
         self.assertNotEqual(job["job"]["payload"]["episodes_hash"], digest)
-        self.assertEqual(self.service.complete_diary(job["job"]["id"], "corrected diary")["diary_id"], diary_id)
+        self.assertEqual(self.service.complete_diary(job["job"]["id"], "corrected diary", attribution_review=approved_diary(job, 'corrected diary'))["diary_id"], diary_id)
 
     def test_changed_evidence_during_generation_rejects_stale_diary(self):
         first = self._episode()
@@ -390,7 +416,7 @@ class RuntimeMemoryBoundaryTest(unittest.TestCase):
         self.assertEqual(self.repo.count_memories(kinds=["diary"]), 0)
         replacement = self.service.claim_job(kinds=["diary"])
         self.assertEqual(set(replacement["materials"]["episode_ids"]), {first, second})
-        self.service.complete_diary(replacement["job"]["id"], "complete output")
+        self.service.complete_diary(replacement["job"]["id"], "complete output", attribution_review=approved_diary(replacement, 'complete output'))
         self.assertEqual(self.repo.count_memories(kinds=["diary"]), 1)
 
     def test_pending_message_during_generation_rejects_diary(self):
@@ -479,6 +505,24 @@ class RuntimeMemoryBoundaryTest(unittest.TestCase):
         explicit = self.service.search("蓝色围巾", [OWNER_SCOPE], kinds=["message"])
         self.assertTrue(any(h["message_id"] == raw for h in explicit))
 
+    def test_synced_current_batch_is_not_history_and_keeps_an_earlier_identical_message(self):
+        question = "我们在哪个剧场见？"
+        previous_ts = self.fx.clock() - 86400
+        for i in range(3):
+            self.service.record_message(local_env(previous_ts - 3 + i), "assistant", f"旧消息{i}", source_ref=f"old-{i}")
+        self.service.record_message(local_env(previous_ts), "user", question, source_ref="prior")
+        for ref, text in (("current-1", question), ("current-2", "靠近东门吗？")):
+            self.service.record_message(local_env(self.fx.clock()), "user", text, source_ref=ref)
+        self.service.reconcile_index()
+        context = self.service.build_context(local_env(), question, current_input_refs=["current-1", "current-2"])
+        self.assertEqual([m["source_ref"] for m in context["working"]], ["old-0", "old-1", "old-2", "prior"])
+        self.assertEqual(context["last_user_ts"], previous_ts)
+        stored = self.service.build_context(local_env(), question)["working"]
+        self.assertEqual([m["source_ref"] for m in stored][-3:], ["prior", "current-1", "current-2"])
+        current_ids = {m["id"] for m in stored if m["source_ref"].startswith("current-")}
+        self.assertFalse(any(item.get("message_id") in current_ids
+                             for item in [*context["recalled"], *context["recall_backfill"]]))
+
     def test_profile_is_bounded_and_keeps_legacy_identity(self):
         fixed = self.repo.add_memory("semantic", OWNER_SCOPE, "fixed identity",
                                      subject_id="owner", origin="legacy", importance=1)
@@ -562,9 +606,9 @@ class StateTest(unittest.TestCase):
         class Client:
             def claim_job(inner, kinds=None):
                 return job
-            def complete_state_update(inner, job_id, changes, expected_version=None):
-                return service.complete_state_update(job_id, changes, expected_version)
-            def fail_job(inner, job_id, error):
+            def complete_state_update(inner, job_id, changes, expected_version=None, **claim):
+                return service.complete_state_update(job_id, changes, expected_version, **claim)
+            def fail_job(inner, job_id, error, **claim):
                 raise AssertionError(error)
         worker = MemoryWorker(Client(), lambda m: "", lambda: "",
                               state_complete_text=lambda m: '{"relationship_delta":1,"add_item":"夜莺耳机"}')
@@ -598,7 +642,8 @@ class StateTest(unittest.TestCase):
             context = self.fx.service.build_context(local_env(), "稳定事实11")
         text = str(prompt_builder.build_conversation_messages(context))
         self.assertIn("稳定事实11", text)
-        self.assertIn("好感度数值（范围 -200 到 200）：0", text)
+        self.assertIn("与当前对话者的关系：普通", text)
+        self.assertNotIn("好感度数值", text)
 
     def test_old_relevant_memory_beats_new_unrelated_fragment(self):
         old = {"kind": "episode", "end_ts": self.fx.clock() - 300 * 86400, "importance": 8}
@@ -660,7 +705,7 @@ class HybridRetrievalTest(unittest.TestCase):
         self.fx.close()
 
     def test_search_returns_original_message_evidence(self):
-        self.fx.service.record_turn(local_env(), "我新买了一条蓝色围巾", "挺适合你")
+        self.fx.service.record_turn(local_env(self.fx.clock()), "我新买了一条蓝色围巾", "挺适合你")
         hits = self.fx.service.search("蓝色围巾", [OWNER_SCOPE], k=5)
         self.assertTrue(hits)
         evidence = [item for hit in hits for item in hit.get("evidence") or []]

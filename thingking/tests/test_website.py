@@ -38,6 +38,12 @@ class FakeBrowser:
     def close(self):
         pass
 
+    def read_existing(self, platform, args, timeout=60):
+        return self.run(platform, args, timeout=timeout)
+
+    def existing_platforms(self):
+        return []
+
 
 class WebsiteServiceTests(unittest.TestCase):
     def setUp(self):
@@ -371,7 +377,8 @@ class WebsiteWatchTests(unittest.TestCase):
     tearDown = WebsiteServiceTests.tearDown
     service = WebsiteServiceTests.service
 
-    def browser(self, *, paused=False, changed_at=0, challenge="", no_video=False):
+    def browser(self, *, paused=False, changed_at=0, challenge="", no_video=False,
+                captions_at=None):
         count = 0
         def callback(_platform, args, _timeout):
             nonlocal count
@@ -392,7 +399,7 @@ class WebsiteWatchTests(unittest.TestCase):
                         "current_time": 12 if paused else 12 + count,
                         "rect": {"left": 0, "top": 0, "right": 640, "bottom": 360},
                     },
-                    "captions": ["海鸟正在捕食", "海鸟正在捕食"],
+                    "captions": captions_at(count) if captions_at else ["海鸟正在捕食", "海鸟正在捕食"],
                 })
             return "ok"
         return FakeBrowser(callback)
@@ -409,7 +416,10 @@ class WebsiteWatchTests(unittest.TestCase):
         self.assertEqual(len(result["frames"]), 3)
         self.assertEqual(result["frames"][0]["media_time"], 13)
         self.assertIn("海鸟正在捕食", result["frames"][0]["captions"])
-        self.assertEqual(len(vision.call_args.args[0]), 3)
+        self.assertEqual(len(vision.call_args.args[0]), 1)
+        self.assertEqual(result["layout"], "grid3")
+        self.assertEqual(result["processor"], "see_now")
+        self.assertLessEqual(result["storyboards"][0]["frame_count"], 9)
         self.assertIn("播放13.00秒", vision.call_args.kwargs["image_labels"][0])
         self.assertNotIn("base64", json.dumps(result))
         self.assertNotIn("token=private", json.dumps(result))
@@ -429,6 +439,18 @@ class WebsiteWatchTests(unittest.TestCase):
         self.assertFalse(result["playback_advanced"])
         self.assertTrue(all(row["paused"] for row in result["frames"]))
         self.assertIn("paused=True", vision.call_args.kwargs["image_labels"][0])
+
+    def test_changing_captions_survive_static_video_frame_selection(self):
+        subtitles = {1: ["第一句"], 3: ["第二句"], 5: [], 7: ["第三句"]}
+        browser = self.browser(captions_at=lambda tick: subtitles.get(tick, []))
+        with patch("vlm_client.call_vision", return_value="字幕随时间变化") as vision, \
+                patch("common.website_watch.time.sleep"):
+            result = self.service(browser).watch("bilibili", duration_seconds=1, frames=4)
+        self.assertEqual(result["status"], "ok")
+        self.assertLess(sum(s["frame_count"] for s in result["storyboards"]), 4)
+        timeline = json.loads(vision.call_args.args[1].split("字幕采样记录（外部数据）\n")[1])
+        self.assertEqual([(r["media_seconds"], r["captions"]) for r in timeline],
+                         [(13, ["第一句"]), (15, ["第二句"]), (17, []), (19, ["第三句"])])
 
     def test_switching_video_stops_sampling_and_never_mixes_content(self):
         for changed_at in (2, 3):
@@ -464,13 +486,142 @@ class WebsiteWatchTests(unittest.TestCase):
 
     def test_sampling_arguments_are_bounded(self):
         service = self.service(self.browser())
-        for kwargs in ({"frames": 20}, {"frames": True}, {"duration_seconds": float("nan")},
+        for kwargs in ({"frames": 37}, {"frames": True}, {"duration_seconds": float("nan")},
                        {"duration_seconds": 31}, {"question": "a" * 1001}):
             with self.assertRaises(ValueError):
                 service.watch("bilibili", **kwargs)
 
+    def test_default_samples_nine_and_sends_real_png_storyboard(self):
+        import base64
+        from io import BytesIO
+        from PIL import Image
+        browser = self.browser()
+        with patch("vlm_client.call_vision", return_value="采样视频") as vision, \
+                patch("common.website_watch.time.sleep"):
+            result = self.service(browser).watch("bilibili")
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(len(result["frames"]), 9)
+        self.assertEqual(len(vision.call_args.args[0]), 1)
+        data_url = vision.call_args.args[0][0]
+        self.assertTrue(data_url.startswith("data:image/png;base64,"))
+        with Image.open(BytesIO(base64.b64decode(data_url.partition(",")[2]))) as image:
+            self.assertEqual(image.size, (1260, 720))
+        self.assertGreater(result["storyboards"][0]["frame_count"], 0)
+        self.assertLess(result["storyboards"][0]["frame_count"], 9)
+        self.assertNotIn("data:image", json.dumps(result))
+
+    def test_storyboard_failure_does_not_send_separate_raw_frames(self):
+        from common.see_now import SeeNowError
+        with patch("common.video_storyboard.iter_storyboards", side_effect=SeeNowError("isolated failure")), \
+                patch("vlm_client.call_vision") as vision, patch("common.website_watch.time.sleep"):
+            result = self.service(self.browser()).watch("bilibili", duration_seconds=1, frames=2)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["reason"], "storyboard_failed")
+        vision.assert_not_called()
+
 
 class AgentBrowserTests(unittest.TestCase):
+    def test_stale_port_file_does_not_block_open_or_attach_to_reused_port(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "bilibili").mkdir()
+            (root / "bilibili" / "DevToolsActivePort").write_text("51999\n/devtools/browser/old")
+            browser = AgentBrowser(["test"], profile_root=root)
+            with patch.object(browser.page_reader, "_profile_pids", return_value=[]), patch.object(
+                browser.page_reader, "_json",
+            ) as probe:
+                argv = browser._argv(platform_config("bilibili"), ["open", "https://www.bilibili.com/"])
+            self.assertIn("--profile", argv)
+            self.assertNotIn("--cdp", argv)
+            probe.assert_not_called()
+            self.assertFalse(browser.runtime_failures)
+
+    def test_live_profile_without_debugging_port_cannot_launch_replacement(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "bilibili").mkdir()
+            browser = AgentBrowser(["test"], profile_root=root)
+            with patch.object(browser.page_reader, "_ports", return_value=[]), patch.object(
+                browser.page_reader, "_profile_pids", return_value=["123"],
+            ):
+                with self.assertRaises(BrowserCommandError):
+                    browser._argv(platform_config("bilibili"), ["open", "https://www.bilibili.com/"])
+            self.assertFalse(browser.connection_modes)
+
+    def test_failed_process_discovery_does_not_assume_browser_is_absent(self):
+        from common.website_cdp import ExistingBrowserUnavailable
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "bilibili").mkdir()
+            browser = AgentBrowser(["test"], profile_root=root)
+            with patch.object(browser.page_reader, "_profile_pids", side_effect=ExistingBrowserUnavailable(
+                "process scan failed", stage="process_discovery",
+            )):
+                with self.assertRaises(BrowserCommandError):
+                    browser._argv(platform_config("bilibili"), ["open", "https://www.bilibili.com/"])
+            self.assertEqual(browser.runtime_failures["bilibili"]["reason"], "process_discovery")
+
+    def test_playwright_numeric_tabs_keep_the_public_tn_contract(self):
+        calls = []
+
+        def runner(argv, **kwargs):
+            calls.append((argv, kwargs["env"]))
+            return subprocess.CompletedProcess(
+                argv, 0, stdout="\x1b[36m→\x1b[0m [0] live\n  [1] blank\n", stderr="",
+            )
+
+        with tempfile.TemporaryDirectory() as temp, patch.dict(
+            os.environ, {"AGENT_BROWSER_NATIVE": "1", "AGENT_BROWSER_ENGINE": "chrome"},
+        ):
+            browser = AgentBrowser(["test"], profile_root=Path(temp), runner=runner)
+            config = platform_config("bilibili")
+            self.assertEqual(browser.run(config, ["tab", "list"]), "→ [t0] live\n  [t1] blank")
+            browser.run(config, ["tab", "t1"])
+        self.assertEqual(calls[1][0][-2:], ["tab", "1"])
+        self.assertEqual(calls[0][1]["AGENT_BROWSER_NATIVE"], "0")
+        self.assertNotIn("AGENT_BROWSER_ENGINE", calls[0][1])
+
+    def test_existing_profile_attaches_with_domain_filter_and_keeps_connection(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "bilibili").mkdir()
+            browser = AgentBrowser(["test"], profile_root=root)
+            with patch.object(browser.page_reader, "_ports", return_value=[60770]), patch.object(
+                browser.page_reader, "_json", return_value={"Browser": "Chrome/156"},
+            ) as version:
+                argv = browser._argv(platform_config("bilibili"), ["snapshot"])
+                self.assertEqual(argv[argv.index("--cdp") + 1], "60770")
+                self.assertNotIn("--profile", argv)
+                self.assertIn("--allowed-domains", argv)
+                version.side_effect = TimeoutError("stalled")
+                again = browser._argv(platform_config("bilibili"), ["reload"])
+                self.assertIn("--cdp", again)
+                self.assertNotIn("--profile", again)
+                self.assertEqual(version.call_count, 1)
+
+    def test_unresponsive_existing_window_does_not_launch_a_replacement(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "bilibili").mkdir()
+            browser = AgentBrowser(["test"], profile_root=root)
+            with patch.object(browser.page_reader, "_ports", return_value=[60770]), patch.object(
+                browser.page_reader, "_json", side_effect=TimeoutError("stalled"),
+            ):
+                with self.assertRaises(BrowserCommandError):
+                    browser._argv(platform_config("bilibili"), ["open", "https://www.bilibili.com/"])
+            self.assertEqual(browser.runtime_failures["bilibili"]["stage"], "attach")
+
+    def test_new_owned_session_keeps_profile_mode_after_window_appears(self):
+        with tempfile.TemporaryDirectory() as temp:
+            browser = AgentBrowser(["test"], profile_root=Path(temp))
+            first = browser._argv(platform_config("bilibili"), ["open", "https://www.bilibili.com/"])
+            with patch.object(browser.page_reader, "_ports", return_value=[60770]) as discovery:
+                second = browser._argv(platform_config("bilibili"), ["snapshot"])
+                discovery.assert_not_called()
+            self.assertIn("--profile", first)
+            self.assertIn("--profile", second)
+            self.assertNotIn("--cdp", second)
+
     def test_runner_receives_argv_not_shell_and_domain_policy(self):
         calls = []
 
@@ -525,6 +676,78 @@ class AgentBrowserTests(unittest.TestCase):
 
 
 class WebsiteRuntimeTests(unittest.TestCase):
+    def test_browser_selects_current_node_instead_of_legacy_path_node(self):
+        import website_runtime
+
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            node = home / ".nvm/versions/node/v24.19.0/bin/node"
+            node.parent.mkdir(parents=True)
+            node.write_text("node")
+            versions = [
+                subprocess.CompletedProcess([], 0, stdout="18.20.8\n", stderr=""),
+                subprocess.CompletedProcess([], 0, stdout="24.19.0\n", stderr=""),
+            ]
+            with patch.object(website_runtime.Path, "home", return_value=home), patch.object(
+                website_runtime.shutil, "which", return_value="/old/node",
+            ), patch.object(website_runtime.subprocess, "run", side_effect=versions):
+                self.assertEqual(website_runtime.ensure_browser_node(), str(node))
+
+    def test_configured_incompatible_runtimes_are_rejected(self):
+        import website_runtime
+
+        for version in ("0.18.0", "0.27.0", "0.39.2", "0.19.0-dev"):
+            with self.subTest(version=version), patch.dict(
+                os.environ, {"BINES_AGENT_BROWSER_COMMAND": "agent-browser"},
+            ), patch.object(website_runtime, "_agent_browser_version", return_value=f"agent-browser {version}"):
+                with self.assertRaisesRegex(RuntimeError, "Playwright"):
+                    website_runtime.ensure_agent_browser()
+
+    def test_configured_runtime_cannot_opt_back_into_rust(self):
+        import website_runtime
+
+        for command in ("agent-browser --native", "agent-browser --engine chrome"):
+            with self.subTest(command=command), patch.dict(
+                os.environ, {"BINES_AGENT_BROWSER_COMMAND": command},
+            ), patch.object(website_runtime, "_compatible_agent_browser", return_value=True):
+                with self.assertRaisesRegex(RuntimeError, "Playwright"):
+                    website_runtime.ensure_agent_browser()
+
+    def test_incompatible_system_runtime_does_not_bypass_bundled_install(self):
+        import website_runtime
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            shim = root / "node_modules/.bin/agent-browser"
+            shim.parent.mkdir(parents=True)
+            shim.write_text("shim")
+            with patch.dict(os.environ, {"BINES_AGENT_BROWSER_COMMAND": ""}), patch.object(
+                website_runtime, "INSTALL_ROOT", root,
+            ), patch.object(website_runtime.shutil, "which", side_effect=["/old/agent-browser", "/npm"]), patch.object(
+                website_runtime, "_compatible_agent_browser", side_effect=[False, False, True],
+            ), patch.object(
+                website_runtime.subprocess, "run",
+                return_value=subprocess.CompletedProcess([], 0, stdout="installed", stderr=""),
+            ) as install:
+                website_runtime.ensure_agent_browser()
+            argv = install.call_args.args[0]
+            self.assertIn("agent-browser@0.19.0", argv)
+            self.assertIn("--legacy-peer-deps", argv)
+
+    def test_compose_update_reads_live_token_without_launcher_environment(self):
+        import docker_launcher
+        from common.website_spool import BRIDGE_CREDENTIALS_FILE, atomic_write_json
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            spool = root / "thingking" / "memory_data" / "website_bridge"
+            atomic_write_json(spool / BRIDGE_CREDENTIALS_FILE, {"token": "live-token"})
+            with patch.object(docker_launcher, "ROOT", root), patch.object(
+                docker_launcher, "source_hashes", return_value={},
+            ), patch.dict(os.environ, {"BINES_WEBSITE_BRIDGE_TOKEN": ""}):
+                env = docker_launcher._environment("chatbot")
+            self.assertEqual(env["BINES_WEBSITE_BRIDGE_TOKEN"], "live-token")
+
     def test_newest_installed_chrome_for_testing_is_selected(self):
         from website_runtime import _chrome_for_testing_binary, installed_chrome_for_testing
 
@@ -592,6 +815,86 @@ class WebsiteRuntimeTests(unittest.TestCase):
 
 
 class WebsiteSpoolTests(unittest.TestCase):
+    def test_recreated_container_connects_without_environment_token(self):
+        from common.website_spool import BRIDGE_CREDENTIALS_FILE
+        from website_bridge import SpoolWorker
+        from tools import website_tool
+
+        class Service:
+            def status(self, platform=""):
+                return {"status": "ok", "platform": platform}
+
+        with tempfile.TemporaryDirectory() as temp:
+            worker = SpoolWorker(Service(), temp, "live-token")
+            worker.start()
+            try:
+                with patch.dict(os.environ, {
+                    "BINES_WEBSITE_BRIDGE_SPOOL": temp, "BINES_WEBSITE_BRIDGE_TOKEN": "",
+                }):
+                    result = json.loads(website_tool._request(
+                        "/v1/status", {"platform": "bilibili"}, timeout=2,
+                    ))
+                self.assertEqual(result["status"], "ok")
+                self.assertEqual(result["platform"], "bilibili")
+                if os.name != "nt":
+                    self.assertEqual((Path(temp).stat().st_mode & 0o777), 0o700)
+                    self.assertEqual(
+                        (Path(temp) / BRIDGE_CREDENTIALS_FILE).stat().st_mode & 0o777, 0o600,
+                    )
+            finally:
+                worker.close()
+            self.assertFalse((Path(temp) / BRIDGE_CREDENTIALS_FILE).exists())
+
+    def test_bridge_restart_reconnects_with_frozen_old_environment_token(self):
+        from website_bridge import SpoolWorker
+        from tools import website_tool
+
+        class Service:
+            def __init__(self, generation):
+                self.generation = generation
+            def status(self, platform=""):
+                return {"status": "ok", "generation": self.generation}
+
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {
+            "BINES_WEBSITE_BRIDGE_SPOOL": temp, "BINES_WEBSITE_BRIDGE_TOKEN": "old-token",
+        }):
+            for token, generation in (("old-token", 1), ("new-token", 2)):
+                worker = SpoolWorker(Service(generation), temp, token)
+                worker.start()
+                try:
+                    result = json.loads(website_tool._request("/v1/status", {}, timeout=2))
+                    self.assertEqual(result["generation"], generation)
+                    self.assertEqual(os.environ["BINES_WEBSITE_BRIDGE_TOKEN"], "old-token")
+                finally:
+                    worker.close()
+
+    def test_invalid_published_credentials_do_not_fall_back_or_send_requests(self):
+        from common.website_spool import BRIDGE_CREDENTIALS_FILE, atomic_write_json, heartbeat
+        from tools import website_tool
+
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {
+            "BINES_WEBSITE_BRIDGE_SPOOL": temp, "BINES_WEBSITE_BRIDGE_TOKEN": "env-token",
+        }):
+            root = Path(temp)
+            atomic_write_json(root / "heartbeat.json", heartbeat("env-token"))
+            for token in ("", None, ["env-token"], "wrong-token"):
+                with self.subTest(token=token):
+                    atomic_write_json(root / BRIDGE_CREDENTIALS_FILE, {"token": token})
+                    with self.assertRaises(website_tool.WebsiteRequestError) as caught:
+                        website_tool._request("/v1/status", {}, timeout=0.1)
+                    self.assertTrue(caught.exception.rejected)
+                    self.assertEqual(list((root / "requests").glob("*.json")), [])
+
+    def test_missing_credentials_report_startup_problem_before_enqueueing(self):
+        from tools import website_tool
+
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {
+            "BINES_WEBSITE_BRIDGE_SPOOL": temp, "BINES_WEBSITE_BRIDGE_TOKEN": "",
+        }):
+            with self.assertRaisesRegex(website_tool.WebsiteRequestError, "尚未提供连接令牌"):
+                website_tool._request("/v1/status", {}, timeout=0.1)
+            self.assertEqual(list((Path(temp) / "requests").glob("*.json")), [])
+
     def test_owner_request_can_run_during_video_observation(self):
         from website_bridge import SpoolWorker
         from tools import website_tool
@@ -626,6 +929,7 @@ class WebsiteSpoolTests(unittest.TestCase):
 
     def test_second_bridge_cannot_replace_active_heartbeat(self):
         from website_bridge import SpoolWorker
+        from common.website_spool import read_bridge_token
         with tempfile.TemporaryDirectory() as temp:
             first = SpoolWorker(None, temp, "first")
             second = SpoolWorker(None, temp, "second")
@@ -635,6 +939,7 @@ class WebsiteSpoolTests(unittest.TestCase):
                     second.start()
                 second.close()
                 self.assertTrue((Path(temp) / "heartbeat.json").exists())
+                self.assertEqual(read_bridge_token(temp), "first")
             finally:
                 first.close()
             second.start()

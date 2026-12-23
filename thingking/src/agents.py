@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import json
+import threading
 from typing import Any, Dict, List, Optional
 
 from config import DEEPSEEK_MODEL
 from common.deepseek_client import get_deepseek_client
 from common.clock import with_current_time
+from common.website_perception import with_website_observations
+from common.model_usage import measured_request
 from thinking_model_helper import ThinkingModelHelper
 from skill_runner import SkillRunner
 
@@ -23,6 +26,7 @@ def _clean_legacy_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any
     cleaned = []
     for original in messages or []:
         message = dict(original)
+        message.pop("reasoning_content", None)
         if message.get("role") == "assistant" and message.get("tool_calls"):
             message.pop("tool_calls", None)
             if not message.get("content"):
@@ -48,8 +52,7 @@ class MainAgent:
         self.skill_instructions = instructions or ""
 
     def get_system_prompt(self) -> str:
-        base = """理解用户意图并按随后给出的角色设定自然回应。
-- 用户问过去的对话、记忆或聊天记录时，先从已提供的上下文中回答，不要调用屏幕或浏览器动作。
+        base = """用户问过去的对话、记忆或聊天记录时，先从已提供的上下文中回答，不要调用屏幕或浏览器动作。
 - 用户明确要求实际操作时，必须使用已启用的本地技能；不要编造执行结果。
 - 不输出括号内的动作描述。若无需回复则保持空内容。
 """
@@ -61,14 +64,42 @@ class MainAgent:
     def _post_chat_completion(self, payload: Dict[str, Any], stream: bool = False):
         request = dict(payload)
         request.pop("stream", None)
-        request["messages"] = with_current_time(request.get("messages") or [])
-        return self.client.chat.completions.create(**request, stream=stream)
+        request["messages"] = with_current_time(with_website_observations(request.get("messages") or []))
+        from common.context_budget import bound_request
+        request["messages"] = bound_request(request["messages"], tools=request.get("tools"),
+                                             response_format=request.get("response_format"),
+                                             max_output_tokens=request.get("max_tokens", 0))
+        payload["messages"] = request["messages"]
+        response = measured_request(self.client.chat.completions.create, **request, stream=stream)
+        if not stream and getattr(response, "choices", None):
+            from thinking_model_helper import _confirm_memory_request
+            _confirm_memory_request(request["messages"])
+        return response
 
     def _ensure_system_prompt(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        return [{"role": "system", "content": self.get_system_prompt()}] + _clean_legacy_messages(messages)
+        rules = {"role": "system", "content": self.get_system_prompt()}
+        cleaned = _clean_legacy_messages(messages)
+        return cleaned if cleaned and cleaned[0] == rules else [rules, *cleaned]
 
     def run_one_turn_streaming_text_only(self, messages: List[Dict], interrupt_check=None):
         holder: Dict[str, Any] = {}
+        cancelled = threading.Event()
+        response_lock = threading.Lock()
+        current_response = [None]
+
+        def close_response():
+            with response_lock:
+                response, current_response[0] = current_response[0], None
+            close = getattr(response, "close", None)
+            if callable(close):
+                close()
+
+        def cancel():
+            cancelled.set()
+            holder["interrupted"] = True
+            close_response()
+
+        holder["cancel"] = cancel
         payload = {
             "messages": self._ensure_system_prompt(messages),
             "model": self.model,
@@ -79,33 +110,60 @@ class MainAgent:
             "temperature": 0.7,
             "top_p": 1,
         }
-        try:
-            response = self._post_chat_completion(payload, stream=True)
-        except Exception as exc:
-            holder["error"] = str(exc)
-            return iter(()), holder
-
         full_content = []
 
         def generate():
             try:
+                # Open the request in the producer thread as well: waiting for the
+                # first HTTP response must not block the desktop interrupt loop.
+                if cancelled.is_set() or (interrupt_check and interrupt_check()):
+                    holder["interrupted"] = True
+                    return
+                response = self._post_chat_completion(payload, stream=True)
+                holder["submitted_messages"] = payload["messages"]
+                with response_lock:
+                    current_response[0] = response
+                if cancelled.is_set():
+                    holder["interrupted"] = True
+                    return
+                request_confirmed = False
                 for chunk in response:
-                    if interrupt_check and interrupt_check():
+                    if cancelled.is_set() or (interrupt_check and interrupt_check()):
                         holder["interrupted"] = True
                         return
                     choices = getattr(chunk, "choices", None) or []
                     if not choices:
                         continue
+                    if not request_confirmed:
+                        from thinking_model_helper import _confirm_memory_request
+                        _confirm_memory_request(payload["messages"])
+                        request_confirmed = True
+                    finish_reason = getattr(choices[0], "finish_reason", None)
+                    if finish_reason:
+                        holder["finish_reason"] = finish_reason
+                    if finish_reason == "length":
+                        holder["error"] = "模型流式输出达到长度上限，回答未完成"
+                        return
+                    if finish_reason and finish_reason != "stop":
+                        holder["error"] = f"模型流式输出未正常结束：{finish_reason}"
+                        return
                     content = getattr(choices[0].delta, "content", None)
                     if content:
                         full_content.append(content)
                         yield content
+                if not cancelled.is_set() and not holder.get("interrupted") and not holder.get("finish_reason"):
+                    holder["error"] = "模型流连接结束但缺少完成标记，回答未完成"
             except Exception as exc:
-                holder["error"] = str(exc)
+                if cancelled.is_set() or holder.get("interrupted"):
+                    holder["interrupted"] = True
+                else:
+                    holder["error"] = str(exc)
             finally:
-                close = getattr(response, "close", None)
-                if callable(close):
-                    close()
+                try:
+                    close_response()
+                except Exception as exc:
+                    if not cancelled.is_set():
+                        holder.setdefault("error", f"关闭模型流失败：{type(exc).__name__}")
                 content = "".join(full_content)
                 holder["message"] = {"role": "assistant", "content": content or None}
 

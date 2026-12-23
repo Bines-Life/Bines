@@ -1,6 +1,7 @@
 """Skills and MCP share the gateway, never another OneBot socket."""
 import json
 import uuid
+from http.client import IncompleteRead
 from urllib.request import Request, build_opener, ProxyHandler
 from urllib.error import HTTPError, URLError
 from chatBot.config import GATEWAY_URL, gateway_token
@@ -15,7 +16,13 @@ class GatewayClient:
         from tools.context import CURRENT_CONTEXT
         context = CURRENT_CONTEXT.get()
         payload = dict(data)
-        current_event_id = event_id or context.event_id
+        # A desktop turn ID is not a persisted QQ event. Only trusted remote
+        # context (or an explicit internal lookup) supplies the gateway identity;
+        # never promote a remote caller without an event to local authority.
+        current_event_id = event_id or (context.event_id if not context.identity.local else None)
+        if not context.identity.local and not current_event_id:
+            raise PermissionError("QQ 操作需要当前可信事件")
+        payload.pop("event_id", None)
         if current_event_id:
             payload["event_id"] = current_event_id
         request = Request(self.url+path, data=json.dumps(payload).encode(), headers={
@@ -26,30 +33,57 @@ class GatewayClient:
                 return json.load(response)["result"]
         except HTTPError as exc:
             with exc:
-                error = json.load(exc).get("error", "gateway error")
+                reply = json.load(exc)
+            error = reply.get("error", "gateway error")
+            if path == "/memory" and exc.code == 503 and reply.get("error_type") == "MemoryUnavailable":
+                from memory.client import MemoryUnavailable
+                raise MemoryUnavailable(error) from None
             raise RuntimeError(error) from None
-        except (URLError, TimeoutError):
-            # An HTTP timeout after dispatch can also be a successful QQ write.
+        except (URLError, TimeoutError, ConnectionError, IncompleteRead):
+            # A timeout, reset/RemoteDisconnected, or truncated acknowledgement
+            # after dispatch can also be a successful QQ write. Never replay it.
             return {"status": "uncertain", "msg": "网关断开或超时；写操作不能自动重发"}
 
     def raw_api(self, action, params=None, timeout=30, operation_id=None):
-        from tools.context import CURRENT_CONTEXT
+        from tools.context import CURRENT_CONTEXT, REPLY_REVIEWER
         from chatBot.capabilities import is_read
-        from chatBot.messages import compact_qq_send_params
+        from chatBot.messages import FORWARD_ACTIONS, compact_qq_send_params, review_qq_send_params
+        from chatBot.recipients import destinations, send_action
+        from common.proactive import owner_contact
         # Receipts must contain the same compact text the gateway dispatches.
-        params = compact_qq_send_params(action, params or {})
+        canonical_send = send_action(action)
+        params = compact_qq_send_params(canonical_send, params or {})
         context = CURRENT_CONTEXT.get()
+
+        def check_turn():
+            reason = context.check() if context.check else ""
+            if reason:
+                raise RuntimeError(f"QQ 操作已取消：{reason}")
+
+        check_turn()
         if context.autonomous:
-            if context.check:
-                reason = context.check()
-                if reason:
-                    raise RuntimeError(f"自主行动已取消：{reason}")
             if not context.contact_allowed and not is_read(action):
                 raise PermissionError("当前自主轮次只允许不打扰他人的读取")
+            if context.planning_only:
+                raise PermissionError("休息思考轮次不执行 NapCat 操作")
+            if not context.owner_contact_allowed and owner_contact(action, params, context.owner_ids):
+                raise PermissionError("主人私聊仍处于冷却或免打扰状态")
         receipt = None
         if not is_read(action):
             if any((item.get("result") or {}).get("status") == "uncertain" for item in context.receipts):
                 raise RuntimeError("本轮已有不确定写操作；先核查原回执，禁止继续发送或重试")
+            review = REPLY_REVIEWER.get()
+            identity = context.identity
+            if review is not None and not identity.local and canonical_send and canonical_send not in FORWARD_ACTIONS:
+                # This reviewer knows the current speaker, their request, and this
+                # conversation's relationship. None of that belongs in another chat.
+                peer = ("group", identity.group) if identity.group else ("private", identity.user)
+                try:
+                    targets = destinations(canonical_send, params)
+                except (ValueError, TypeError):
+                    targets = []  # Leave validation of a malformed destination to the gateway.
+                if targets == [peer]:
+                    params = review_qq_send_params(canonical_send, params, review)
             if operation_id is None:
                 index = len(context.receipts)
                 operation_id = f"{context.turn_id}:tool:{index}" if context.turn_id else str(uuid.uuid4())
@@ -57,7 +91,11 @@ class GatewayClient:
                 operation_id = context.turn_id+":tool:"+operation_id
             if context.turn_id:
                 receipt = {"action": action, "params": params or {}, "operation_id": operation_id}
-                context.receipts.append(receipt)
+        # Ordinary replies also carry a queue lease. Check after parameter and
+        # receipt preparation, before any gateway request or write is dispatched.
+        check_turn()
+        if receipt is not None:
+            context.receipts.append(receipt)
         result = self.request("/action", {
             "action": action, "params": params or {}, "timeout": timeout, "operation_id": operation_id,
         }, timeout)

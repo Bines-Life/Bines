@@ -10,7 +10,6 @@ import queue
 from datetime import datetime
 from pathlib import Path
 from flask import Flask, render_template, jsonify, request, Response, stream_with_context
-from flask_cors import CORS
 import json
 import zmq
 
@@ -21,6 +20,7 @@ if str(ROOT_DIR) not in sys.path:
 
 from config import HTTP_HOST, HTTP_PORTS, PRESENCE_STATE_PATH
 from common.zmq_bus import create_publisher
+from common.admin_auth import install_admin_guard
 from process_registry import get_processes
 from process_runtime import ProcessTree, build_python_runtime_env, find_port_listeners, resolve_process_command
 from service_supervisor import ServiceSupervisor
@@ -33,7 +33,7 @@ from realtime_screen_config import (
 
 app = Flask(__name__, template_folder=os.path.join(ROOT_DIR, "server", "templates"),
             static_folder=os.path.join(ROOT_DIR, "server", "static"))
-CORS(app)
+install_admin_guard(app, "manager", entrypoints=("/", "/status", "/control"))
 
 
 # 缓存游戏模式状态（因为我们无法从Thinking进程查询状态，所以只能在管理器本地缓存一份）
@@ -280,6 +280,16 @@ def _legacy_get_process_status(name):
 # Legacy process helpers above are retained for reference; all entry points below
 # use the shared supervisor instead of list-order sleeps and ad-hoc Popen calls.
 supervisor = ServiceSupervisor(PROCESSES)
+
+from server.status_dashboard import create_status_blueprint
+from common.memory_portability_web import create_portability_blueprint
+from common.admin_settings import create_settings_blueprint
+from server.state_controls import create_state_controls_blueprint
+
+app.register_blueprint(create_status_blueprint(supervisor, HTTP_PORTS))
+app.register_blueprint(create_portability_blueprint())
+app.register_blueprint(create_settings_blueprint())
+app.register_blueprint(create_state_controls_blueprint(supervisor))
 
 
 def start_process(config):
@@ -680,10 +690,9 @@ def _realtime_screen_ensure_from_config():
         return False, "纯 ChatBot 模式不启动屏幕模块"
     data = load_realtime_screen_config(REALTIME_SCREEN_CONFIG_PATH)
 
-    # 【新增】无论是否启动，都同步工具 schema 状态
-    # 实时分析启用 -> 禁用 get_screen_info; 实时分析禁用 -> 启用 get_screen_info
+    # 自动拼图之外仍允许主动截图：细字、指定区域和失效结果都需要它。
     realtime_enabled = data.get("enabled", False)
-    _update_skill_action_enabled("get_screen_info", not realtime_enabled)
+    _update_skill_action_enabled("get_screen_info", True)
 
     if not realtime_enabled:
         return False, "配置中未启用，不启动"
@@ -695,7 +704,7 @@ def _realtime_screen_ensure_from_config():
     return ok, msg
 
 
-@app.route('/api/realtime_screen_ensure_from_config', methods=['GET'])
+@app.route('/api/realtime_screen_ensure_from_config', methods=['POST'])
 def api_realtime_screen_ensure_from_config():
     """根据保存的配置决定是否启动实时屏幕分析。在其他模块启动完成后由 Thinking 调用。"""
     try:
@@ -732,25 +741,45 @@ def save_realtime_screen_config():
     """保存配置；运行过程中根据本次保存的 enabled 状态启动或停止实时屏幕分析脚本。"""
     try:
         body = request.get_json() or {}
-        merged = dict(DEFAULT_REALTIME_SCREEN_CONFIG)
+        merged = load_realtime_screen_config(REALTIME_SCREEN_CONFIG_PATH)
         merged.update(body)
         config = normalize_realtime_screen_config(merged)
         persist_realtime_screen_config(REALTIME_SCREEN_CONFIG_PATH, config)
-        enabled = config.get("enabled", False)
-
-        # 【新增】状态切换时同步工具 schema
-        _update_skill_action_enabled("get_screen_info", not bool(enabled))
-
-        if enabled:
-            ok, msg = _realtime_screen_start()
-            if not ok:
-                return jsonify({"success": False, "message": msg}), 500
-            return jsonify({"success": True, "message": msg})
-        else:
-            _realtime_screen_stop()
-            return jsonify({"success": True, "message": "已关闭并停止实时屏幕分析脚本"})
+        return _apply_screen_config(config)
     except Exception as e:
         return jsonify({"success": False, "message": str(e)}), 500
+
+
+def _apply_screen_config(config):
+    enabled = config.get("enabled", False)
+
+    # 【新增】状态切换时同步工具 schema
+    _update_skill_action_enabled("get_screen_info", True)
+
+    if enabled:
+        ok, msg = _realtime_screen_start()
+        if not ok:
+            return jsonify({"success": False, "message": msg}), 500
+        return jsonify({"success": True, "message": msg})
+    else:
+        _realtime_screen_stop()
+        return jsonify({"success": True, "message": "已关闭并停止实时屏幕分析脚本"})
+
+
+@app.post("/api/control/screen/apply")
+def apply_screen_config():
+    from common.admin_settings import ConfigurationError, SettingsStore
+    store = SettingsStore()
+    if Path(REALTIME_SCREEN_CONFIG_PATH).resolve() != (store.root / "server/realtime_screen_config.json").resolve():
+        return jsonify(success=False, message="当前配置目录与屏幕进程不同，请在对应宿主机应用"), 409
+    try:
+        saved = store.document("screen")
+        enabled = saved["content"].get("enabled", False)
+        if type(enabled) is not bool:
+            return jsonify(success=False, message="屏幕配置的 enabled 必须为布尔值"), 400
+        return _apply_screen_config(saved["content"])
+    except (OSError, ConfigurationError):
+        return jsonify(success=False, message="无法读取已保存的屏幕配置"), 400
 
 
 if __name__ == '__main__':

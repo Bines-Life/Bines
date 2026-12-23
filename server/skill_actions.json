@@ -71,6 +71,11 @@
       "enabled": true
     },
     {
+      "name": "search_meme",
+      "description": "用当前消息中的短梗词查询梗 Wiki，供闲聊接梗或解释含义。",
+      "enabled": true
+    },
+    {
       "name": "web_fetch",
       "description": "使用 DeepSeek Fetch API 读取指定网页正文与标题，保留来源 URL。",
       "enabled": true
@@ -293,6 +298,11 @@
     {
       "name": "update_status",
       "description": "更新动态状态记忆：地点、好感度、物品、任务、用户状态、NPC状态、记忆亮点等。",
+      "enabled": true
+    },
+    {
+      "name": "read_memory_source",
+      "description": "在当前会话权限内分页展开检索来源，返回有界原文与下一页偏移。",
       "enabled": true
     },
     {

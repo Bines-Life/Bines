@@ -1,20 +1,22 @@
 ARG BASE_IMAGE=docker.m.daocloud.io/library/python:3.12-slim
+ARG NODE_IMAGE=docker.m.daocloud.io/library/node:22-bookworm-slim
+FROM ${NODE_IMAGE} AS see-now-node
 FROM ${BASE_IMAGE}
+
+COPY --from=see-now-node /usr/local/bin/node /usr/local/bin/node
 
 ARG BINES_UID=1000
 ARG BINES_GID=1000
 ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
-ARG APT_MIRROR=mirrors.tuna.tsinghua.edu.cn
+ARG APT_MIRROR=https://mirrors.tuna.tsinghua.edu.cn
 
 ENV PIP_INDEX_URL=${PIP_INDEX_URL} \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
-RUN sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/* \
-    && apt-get update \
-    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates tzdata \
-    && rm -rf /var/lib/apt/lists/*
+COPY deploy/docker/install_apt.py /usr/local/bin/bines-install-apt.py
+RUN python /usr/local/bin/bines-install-apt.py --mirror "${APT_MIRROR}" ca-certificates tzdata libstdc++6
 
 WORKDIR /app
 

@@ -21,6 +21,12 @@ STRANGER_QQ = "20002"
 GROUP_ID = "30003"
 
 
+def approved_diary(claim, text):
+    """Synthetic passing reviewer receipt for diary lifecycle tests only."""
+    from memory.attribution import receipt
+    return receipt(claim["materials"], text)
+
+
 class FakeEmbedder:
     """Deterministic character-bigram embedding: similar strings get similar vectors."""
 
@@ -57,7 +63,9 @@ class Clock:
 class MemoryFixture:
     def __init__(self, clock_start=1_790_000_000.0, **settings_overrides):
         self.tmp = Path(tempfile.mkdtemp(prefix="bines_memory_test_"))
-        overrides = {"summarize_trigger": 6, "summarize_chunk": 4, "working_window": 4, "state_updates": False}
+        overrides = {"summarize_trigger": 6, "summarize_chunk": 4, "working_window": 4,
+                     "working_segment_extra": 0, "state_updates": False,
+                     "associations_enabled": False}
         overrides.update(settings_overrides)
         self.settings = MemorySettings(data_dir=self.tmp, owner_qq_ids=frozenset({OWNER_QQ}), **overrides)
         self.clock = Clock(clock_start)

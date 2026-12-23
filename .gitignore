@@ -22,11 +22,18 @@ venv/
 .tools/buildx/
 .tools/install.lock
 .tools/python/
+.tools/native/
 .tools/installer/
 .tools/downloads/
 .tools/memory_export/
+.tools/memory-delivery/
 .tools/memory-repair-*/
+.tools/memory-persona-audit-*/
+.tools/persona-interest-*/
+.tools/qq-quote-*/
+.tools/qq-turn-wait-*/
 .tools/agent-browser/
+.tools/chatbot-clone/
 singing/singing_venv/
 voiceprints
 /model
@@ -45,6 +52,7 @@ realtime_screen_config.json
 server/realtime_screen_context.json
 server/realtime_screen_flush.signal
 server/realtime_screen_pid.txt
+server/realtime_screen_observation.json
 presence_state.json
 presence_state.json.tmp
 thingking/src/bored_rl_weights.json
@@ -98,6 +106,7 @@ test/
 .workbuddy/
 
 memory_data/
+memory_data.reset-pending/
 tests/
 !thingking/tests/
 # Local config backup may contain credentials
@@ -112,3 +121,4 @@ deploy/napcat/data/
 deploy/napcat/.env
 deploy/napcat/qrcode.png
 mcp.servers.json
+.tools/memory-subject-audit-*/

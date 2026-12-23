@@ -5,8 +5,10 @@ import html
 import inspect
 import json
 import ast
+import importlib.util
 from pathlib import Path
 import re
+import sys
 from typing import Any, Dict, Iterable, List, Mapping
 
 
@@ -16,12 +18,15 @@ CALL_END = "[[/SKILL_CALL]]"
 QQ_ALLOWED_ACTIONS = {
     "get_time", "send_qq_group_msg", "send_qq_private_msg",
     "napcat_call", "napcat_discover", "napcat_catalog", "napcat_send", "napcat_forward",
-    "napcat_events", "update_status", "search_memory", "browser_search", "web_fetch",
+    "napcat_events", "update_status", "search_memory", "read_memory_source", "cite_memory", "browser_search", "web_fetch",
+    "napcat_collect_sticker", "napcat_search_stickers", "napcat_send_sticker",
+    "learn_expression", "search_meme",
 }
 QQ_GROUP_OWNER_ACTIONS = {"napcat_custom_faces", "napcat_send_custom_face"}
 NAPCAT_ACTIONS = {
     "napcat_call", "napcat_discover", "napcat_catalog", "napcat_operation", "napcat_events",
     "napcat_send", "napcat_forward", "napcat_custom_faces", "napcat_send_custom_face",
+    "napcat_collect_sticker", "napcat_search_stickers", "napcat_send_sticker",
 }
 QQ_OWNER_ACTIONS = QQ_ALLOWED_ACTIONS | QQ_GROUP_OWNER_ACTIONS | {
     "napcat_operation", "mcp_discover", "mcp_call",
@@ -177,6 +182,7 @@ class SkillRunner:
 
     def actions_for_source(self, source: str | None = None, allowed_skills: Iterable[str] | None = None) -> set[str]:
         enabled = self._enabled_actions()
+        enabled -= self.unavailable_actions().keys()
         if source in ("QQ", "qq"):
             from tools.context import CURRENT_CONTEXT
             context = CURRENT_CONTEXT.get()
@@ -196,6 +202,23 @@ class SkillRunner:
             }
             enabled &= allowed_actions
         return enabled
+
+    def unavailable_actions(self) -> Dict[str, str]:
+        """Check platform prerequisites without importing UI drivers or touching devices."""
+        music = {name for name, function in self.registry.items()
+                 if getattr(function, "module", "") == "music_tool"
+                 or getattr(function, "__module__", "") == "tools.music_tool"}
+        if not music:
+            return {}
+        if sys.platform != "win32":
+            reason = "网易云桌面控制需要 Windows UI Automation"
+        else:
+            try:
+                available = importlib.util.find_spec("uiautomation") is not None
+            except (ImportError, ValueError):
+                available = False
+            reason = "" if available else "未安装网易云桌面控制依赖 uiautomation"
+        return {name: reason for name in music} if reason else {}
 
     @staticmethod
     def _parameter_schema(annotation) -> Dict[str, Any]:
@@ -251,7 +274,8 @@ class SkillRunner:
                     if parameter.default is inspect.Parameter.empty:
                         required.append(name)
             tools.append({"type": "function", "function": {
-                "name": action, "description": self._action_description(action),
+                # The parameter schema already supplies the Python signature.
+                "name": action, "description": self._action_description(action).splitlines()[0],
                 "parameters": {"type": "object", "properties": properties, "required": required},
             }})
         return tools
@@ -273,21 +297,22 @@ class SkillRunner:
             if not actions:
                 continue
             sections.append(f"### {name}: {skill['description']}\n{skill['instructions']}")
-            if name == "napcat" and "napcat_call" in enabled:
-                from chatBot.catalog import model_api_index
-                from chatBot.capabilities import SCOPED
-                from tools.context import CURRENT_CONTEXT
-                identity = CURRENT_CONTEXT.get().identity
-                sections.append(model_api_index(identity.local or identity.owner, SCOPED))
-            for action in actions:
-                sections.append(f"Action `{action}` — {self._action_description(action)}")
+            if not native:
+                for action in actions:
+                    description = self._action_description(action)
+                    first, _, signature = description.partition("\nArguments:")
+                    sections.append(f"Action `{action}` — {first.splitlines()[0]}"
+                                    + (f"\nArguments:{signature}" if signature else ""))
         if native:
+            # The final scoped voice guard already carries the channel output
+            # rules. Repeating them here would outweigh the ongoing conversation.
             return (
                 "通过原生工具调用执行操作，可在一轮中调用多个工具，按返回结果继续组合接口。"
                 "NapCat 原生接口统一使用 napcat_call，参数和消息段由你决定；"
                 "需要参数说明时调用 napcat_discover，无需套用固定 action 模板。"
                 "消息数量、分段、图文组合、引用、@及目标会话由你自主选择。"
-                "已通过接口发送的回复不在最终文本重复；需要继续说话时可以继续发送。\n\n"
+                "已通过接口发送的回复不在最终文本重复；当前话已说完就结束，"
+                "不因收到工具回执而追加收尾、解释或提问。复杂任务仍按实际目标继续。\n\n"
                 "工具回执只报告本次操作结果，不代表对方发来了新消息，也不代表等待时间已经过去。"
                 "普通对话只回应已经收到的消息；可信 [System Event: Will] 允许依据本轮自主意图执行。"
                 "想等待对方回复时直接结束，"
@@ -390,26 +415,55 @@ class SkillRunner:
         return journal.execute(command, execute) if journal else execute()
 
     def _execute(self, command, *, source=None, allowed_skills=None):
+        from common.memory_journal import tool_failure
+        from tools.context import CURRENT_CONTEXT
+
+        def check_turn():
+            check = CURRENT_CONTEXT.get().check
+            reason = check() if check else ""
+            if reason:
+                raise RuntimeError(f"工具执行已取消：{reason}")
+
+        def failed(message, code="execution_error"):
+            return json.dumps(tool_failure("技能执行失败：" + message, code=code), ensure_ascii=False)
+
         skill_name = command.get("skill")
         action = command.get("action")
         args = command.get("args")
         if skill_name not in self.skills:
-            return f"技能执行失败：未知技能 {skill_name!r}。"
+            return failed(f"未知技能 {skill_name!r}。", "unknown_skill")
         if self.action_to_skill.get(action) != skill_name:
-            return f"技能执行失败：动作 {action!r} 不属于技能 {skill_name!r}。"
+            return failed(f"动作 {action!r} 不属于技能 {skill_name!r}。", "invalid_action")
+        unavailable = self.unavailable_actions().get(action)
+        if unavailable:
+            return failed(unavailable, "capability_unavailable")
         if action not in self.actions_for_source(source, allowed_skills):
-            return f"技能执行失败：动作 {action!r} 未启用或当前消息来源无权调用。"
+            return failed(f"动作 {action!r} 未启用或当前消息来源无权调用。", "action_not_allowed")
         if not isinstance(args, dict):
-            return "技能执行失败：args 必须是对象。"
+            return failed("args 必须是对象。", "invalid_arguments")
         function = self.registry.get(action)
         if function is None:
-            return f"技能执行失败：Python 动作 {action!r} 不存在。"
+            return failed(f"Python 动作 {action!r} 不存在。", "unknown_action")
+        # execute() has already persisted the journal entry. A lease check here
+        # must propagate, rather than becoming a tool error the model can ignore.
+        check_turn()
         try:
             target = function.resolve() if hasattr(function, "resolve") else function
             inspect.signature(target).bind(**args)
-            result = function(**args)
-            return str(result)
         except TypeError as exc:
-            return f"技能执行失败：参数不匹配：{exc}"
+            check_turn()
+            return failed(f"参数不匹配：{exc}", "invalid_arguments")
         except Exception as exc:
-            return f"技能执行失败：{type(exc).__name__}: {exc}"
+            check_turn()
+            return failed(f"{type(exc).__name__}: {exc}")
+        # Lazy imports can be slow; revalidate immediately before the real action.
+        check_turn()
+        try:
+            result = target(**args)
+            return json.dumps(result, ensure_ascii=False, default=str) if isinstance(result, (dict, list)) else str(result)
+        except TypeError as exc:
+            check_turn()
+            return failed(f"参数不匹配：{exc}", "invalid_arguments")
+        except Exception as exc:
+            check_turn()
+            return failed(f"{type(exc).__name__}: {exc}")

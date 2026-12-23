@@ -13,6 +13,7 @@ from urllib.request import Request, build_opener, ProxyHandler
 from common.env import load_env
 from common.website_spool import (
     atomic_write_json,
+    read_bridge_token,
     read_json,
     signed_envelope,
     verify_envelope,
@@ -42,6 +43,8 @@ def _authorize(*, human=False, plan_id=""):
     context = CURRENT_CONTEXT.get()
     if not context.identity.privileged:
         raise PermissionError("网站账号仅允许本机或主人私聊使用")
+    if context.autonomous and context.planning_only:
+        raise PermissionError("当前休息思考轮次不执行网站操作")
     if not human:
         return
     if context.check:
@@ -112,9 +115,14 @@ def _request(route, payload, timeout=90):
 
 
 def _spool_request(root, route, payload, timeout):
-    token = os.environ.get("BINES_WEBSITE_BRIDGE_TOKEN", "")
+    try:
+        token = read_bridge_token(root, os.environ.get("BINES_WEBSITE_BRIDGE_TOKEN", ""))
+    except (OSError, ValueError) as exc:
+        raise WebsiteRequestError("网站浏览器桥认证信息无法读取；请重启浏览器桥", rejected=True) from exc
     if not token:
-        raise WebsiteRequestError("网站浏览器桥令牌缺失", rejected=True)
+        raise WebsiteRequestError(
+            "网站浏览器桥尚未提供连接令牌；请通过 python bines.py 启动 Bines", rejected=True,
+        )
     try:
         current = read_json(root / "heartbeat.json")
         ready = verify_envelope(token, "heartbeat", current)
@@ -228,8 +236,8 @@ def website_media_status(platform: str) -> str:
     return _request("/v1/media-status", {"platform": platform})
 
 def website_watch(platform: str, question: str = "", duration_seconds: float = 6,
-                  frames: int = 3) -> str:
-    """观察当前可见视频的连续画面和字幕；采样1–30秒、2–6帧，不采集声音或控制播放。"""
+                  frames: int = 9) -> str:
+    """采样当前可见视频1–30秒、2–36帧（默认9），经See Now筛选为3×3九宫格；不采集声音或控制播放。"""
     _authorize()
     context = CURRENT_CONTEXT.get()
     def check():

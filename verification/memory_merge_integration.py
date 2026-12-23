@@ -104,6 +104,47 @@ class MemoryMergeIntegration(unittest.TestCase):
         self.assertEqual(state["relationship_score"], 134)
         self.assertEqual(state["active_quest"], "周五一起听歌")
 
+    def test_autonomous_research_keeps_receipt_and_cannot_replace_shared_highlights(self):
+        from dataclasses import replace
+        from common.memory_journal import MemoryJournal
+        from tools.memory_tool import update_status
+
+        shared = ["管理员画了碧波的头像"] + [f"约定 {i}" for i in range(40)]
+        self.memory.put_state("owner", {"memory_highlights": shared})
+        ctx = self.context({"post_type": "bines_proactive", "user_id": 1, "self_id": 99,
+                            "message_type": "private", "proactive": {}})
+        # This historical row used to match the fabricated external ID "...:None".
+        self.store.add(ctx.identity, "user", "早先的对话", external_id="99:p:1:None")
+        journal = MemoryJournal(self.hub.outbox, identity_envelope(ctx.identity), ctx.event_id,
+                                autonomous=True, event_ids=[ctx.event_id])
+        note = "展柜照明的实验观察。" * 150
+        command = {"action": "update_status", "args": {"add_memory_highlight": note,
+                   "remove_memory_highlight": shared[0], "npc_activity": "读书", "important_thing": "读完第一章"}}
+        with tool_context(replace(ctx, autonomous=True, journal=journal)), patch(
+                "chatBot.memory_hub.GatewayMemoryClient", return_value=self.memory):
+            result = journal.execute(command, lambda: update_status(**command["args"]))
+            self.assertIn("动态状态已更新", result)
+            version = self.memory.get_state("owner")["version"]
+            journal.execute({"action": "update_status", "args": {"add_memory_highlight": note}},
+                            lambda: update_status(add_memory_highlight=note))
+            self.assertEqual(self.memory.get_state("owner")["version"], version)
+            # The gateway derives provenance even for an older or malformed client.
+            for data in ({"data": {"memory_highlights": []}}, {"data": {}, "changes": {"remove_memory_highlight": shared[0]}}):
+                with self.assertRaisesRegex(RuntimeError, "高光"):
+                    self.memory.call("put_state", source_ref="unrelated-human", autonomous_envelope=None, **data)
+        self.hub.sync()
+        state = self.memory.get_state("owner")["data"]
+        self.assertEqual(state["memory_highlights"], shared)
+        self.assertEqual((state["npc_state"]["current_activity"], state["important_thing"]), ("读书", "读完第一章"))
+        conn = self.hub.service.repo.conn
+        write = conn.execute("SELECT * FROM state_effects WHERE kind='autonomous_operations'").fetchone()
+        self.assertEqual(write["source_ref"], journal.prefix + ":turn")
+        self.assertIsNone(write["message_id"])
+        receipt = conn.execute("SELECT memory_id FROM experiences WHERE source_ref=?", (journal.last_tool_receipt,)).fetchone()
+        detail = self.memory.call("memory_detail", memory_id=receipt["memory_id"], scope="owner")
+        records = [root["record"] for root in detail["roots"] if root.get("source_ref") == journal.last_tool_receipt]
+        self.assertEqual(records[0]["args"]["add_memory_highlight"], note)
+
     def test_memory_search_ignores_model_supplied_owner_scope_in_group(self):
         self.memory.add_memory("semantic", "owner", "主人生日秘密", subject_id="owner")
         self.memory.add_memory("episode", "qq:99:group:10", "群里的耳机约定")
@@ -114,18 +155,22 @@ class MemoryMergeIntegration(unittest.TestCase):
             hits = self.memory.search("生日", ["qq:99:group:10"], k=10)
         self.assertEqual([hit["content"] for hit in hits], ["主人生日秘密"])
 
-    def test_manual_state_write_cancels_same_message_background_job(self):
+    def test_manual_state_write_and_background_extraction_apply_independent_fields(self):
         from tools.memory_tool import update_status
         self.memory.put_state("owner", {"relationship_score": 133})
-        ctx = self.context(event("1", text="谢谢你一直陪我"))
+        ctx = self.context(event("1", text="谢谢你一直陪我，下周二我们约好去看花"))
         with tool_context(ctx), patch("chatBot.memory_hub.GatewayMemoryClient", return_value=self.memory):
             self.memory.build_context({})
             job = self.hub.service.claim_job(kinds=["update_state"])
             self.assertIsNotNone(job)
             update_status(relationship_delta=1)
-        result = self.memory.complete_state_update(job["job"]["id"], {"relationship_delta": 1})
-        self.assertEqual(result["status"], "ignored")
-        self.assertEqual(self.memory.get_state("owner")["data"]["relationship_score"], 134)
+        changes = {"relationship_delta": 1, "add_memory_highlight": "下周二去看花"}
+        result = self.memory.complete_state_update(job["job"]["id"], changes, expected_version=job["materials"]["version"])
+        self.assertEqual(result["status"], "done")
+        self.assertEqual(self.memory.complete_state_update(job["job"]["id"], changes)["status"], "ignored")
+        state = self.memory.get_state("owner")["data"]
+        self.assertEqual(state["relationship_score"], 134)
+        self.assertEqual(state["memory_highlights"], ["下周二去看花"])
 
     def test_history_import_does_not_reapply_old_relationship_changes(self):
         ev = event("1", msg_id=456, text="历史问候")
@@ -154,7 +199,8 @@ class MemoryMergeIntegration(unittest.TestCase):
         result = self.memory.complete_summary(claimed["job"]["id"], "包含撤回内容", [], [], 5)
         self.assertEqual(result["status"], "ignored")
         with tool_context(contexts[-1]):
-            self.assertIn("[消息已撤回]", str(self.memory.build_context({})["working"]))
+            working = self.memory.build_context({})["working"]
+            self.assertEqual([m["content"] for m in working], ["消息2", "消息3", "消息4"])
 
     def test_legacy_state_and_memories_import_once(self):
         self.store.update_state(LOCAL_IDENTITY, {"important_thing": "旧约定"})
@@ -215,12 +261,15 @@ class MemoryMergeIntegration(unittest.TestCase):
         self.assertEqual(repo.get_state("owner")["data"], {"important_thing": "新版数据"})
         repo.close()
 
-    def test_profile_dependencies_keep_three_python_processes(self):
+    def test_profile_dependencies_include_rag_web_and_three_qq_processes(self):
         from process_registry import get_processes
         light = get_processes(profile="chatbot")
         full = {row["name"]: row for row in get_processes(profile="full")}
-        self.assertEqual([row["name"] for row in light], ["ChatBot", "QQ Thinking", "Memory Worker"])
-        self.assertEqual(light[0]["depends_on"], [])
+        self.assertEqual([row["name"] for row in light], ["RAG Web", "ChatBot", "QQ Thinking", "Memory Worker"])
+        light_by_name = {row["name"]: row for row in light}
+        self.assertEqual(light_by_name["ChatBot"]["depends_on"], [])
+        for name in ("RAG Web", "QQ Thinking", "Memory Worker"):
+            self.assertEqual(light_by_name[name]["depends_on"], ["ChatBot"])
         self.assertEqual(full["Memory Worker"]["depends_on"], ["ChatBot"])
         for name in ("ChatBot", "Thinking", "RAG Web"):
             self.assertIn("RAG Server", full[name]["depends_on"])

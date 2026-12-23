@@ -7,7 +7,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence
+from typing import Any, Callable, Collection, Dict, Iterable, Iterator, List, Optional, Sequence
 
 from .models import ROLES, content_hash, is_system_event
 
@@ -149,10 +149,19 @@ class MemoryRepository:
         self.conn = sqlite3.connect(str(db_path), isolation_level=None, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.create_function("consolidation_candidate", 3, consolidation_candidate, deterministic=True)
+        # Several local workers share one SQLite file; wait briefly instead of failing
+        # the turn with "database is locked" during short write bursts.
+        self.conn.execute("PRAGMA busy_timeout = 10000")
         self.conn.execute("PRAGMA foreign_keys = ON")
         if str(db_path) != ":memory:":
             self.conn.execute("PRAGMA journal_mode = WAL")
         self.conn.executescript(_SCHEMA)
+        job_columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(jobs)")}
+        for column in ("started_at", "duration_seconds"):
+            if column not in job_columns:
+                self.conn.execute(f"ALTER TABLE jobs ADD COLUMN {column} REAL")
+        if "lease_recoveries" not in job_columns:
+            self.conn.execute("ALTER TABLE jobs ADD COLUMN lease_recoveries INTEGER NOT NULL DEFAULT 0")
         self.conn.execute(
             "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),)
         )
@@ -217,9 +226,7 @@ class MemoryRepository:
             )
             return
         if existing["scope"] != scope:
-            # Identity links changed (e.g. a QQ account was linked to the owner): move the conversation.
-            self.conn.execute("UPDATE conversations SET scope = ? WHERE id = ?", (scope, conversation_id))
-            self.conn.execute("UPDATE messages SET scope = ? WHERE conversation_id = ?", (scope, conversation_id))
+            raise StateConflict("conversation identity changed; use MemoryService.resolve for a source-aware migration")
         if title:
             self.conn.execute("UPDATE conversations SET title = ? WHERE id = ?", (title, conversation_id))
 
@@ -284,12 +291,16 @@ class MemoryRepository:
         )
         return [dict(r) for r in rows]
 
-    def last_message(self, conversation_id: str, role: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    def last_message(self, conversation_id: str, role: Optional[str] = None, *,
+                     exclude_ids: Collection[int] = ()) -> Optional[Dict[str, Any]]:
         sql = "SELECT * FROM messages WHERE conversation_id = ? AND LOWER(origin) != 'archived'"
         params: List[Any] = [conversation_id]
         if role:
             sql += " AND role = ?"
             params.append(role)
+        if exclude_ids:
+            sql += " AND id NOT IN (SELECT value FROM json_each(?))"
+            params.append(json.dumps(list(exclude_ids)))
         row = self.conn.execute(sql + " ORDER BY ts DESC, id DESC LIMIT 1", params).fetchone()
         return dict(row) if row else None
 
@@ -537,8 +548,9 @@ class MemoryRepository:
         )
         return [_memory_row(r) for r in rows]
 
-    def deleted_indexed_memory_ids(self) -> List[str]:
-        rows = self.conn.execute("SELECT id FROM memories WHERE deleted = 1 AND indexed_at IS NOT NULL")
+    def deleted_indexed_memory_ids(self, limit: Optional[int] = None) -> List[str]:
+        rows = self.conn.execute("SELECT id FROM memories WHERE deleted = 1 AND indexed_at IS NOT NULL ORDER BY id"
+                                 + (" LIMIT ?" if limit is not None else ""), (limit,) if limit is not None else ())
         return [r["id"] for r in rows]
 
     def mark_indexed(self, memory_ids: Sequence[str], indexed: bool = True) -> None:
@@ -600,12 +612,15 @@ class MemoryRepository:
         payload: Dict[str, Any],
         dedupe_key: str,
         conversation_id: Optional[str] = None,
+        *,
+        available_at: Optional[float] = None,
     ) -> Optional[int]:
         now = self.clock()
         cursor = self.conn.execute(
             "INSERT OR IGNORE INTO jobs(kind, scope, conversation_id, payload, status, available_at, dedupe_key, "
             "created_at, updated_at) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)",
-            (kind, scope, conversation_id, json.dumps(payload, ensure_ascii=False), now, dedupe_key, now, now),
+            (kind, scope, conversation_id, json.dumps(payload, ensure_ascii=False),
+             max(now, available_at) if available_at is not None else now, dedupe_key, now, now),
         )
         return int(cursor.lastrowid) if cursor.rowcount else None
 
@@ -629,7 +644,9 @@ class MemoryRepository:
             (json.dumps(payload, ensure_ascii=False), self.clock(), job_id),
         )
 
-    def claim_job(self, lease_seconds: int, kinds: Optional[Sequence[str]] = None) -> Optional[Dict[str, Any]]:
+    def claim_job(self, lease_seconds: int, kinds: Optional[Sequence[str]] = None,
+                  excluded: Sequence[int] = (), max_lease_recoveries: Optional[int] = None,
+                  on_lease_exhausted: Optional[Callable[[str, Dict[str, Any]], None]] = None) -> Optional[Dict[str, Any]]:
         now = self.clock()
         sql = (
             "SELECT * FROM jobs WHERE ((status = 'pending' AND available_at <= ?) "
@@ -639,13 +656,32 @@ class MemoryRepository:
         if kinds:
             sql += f" AND kind IN ({','.join('?' for _ in kinds)})"
             params.extend(kinds)
+        if excluded:
+            sql += f" AND id NOT IN ({','.join('?' for _ in excluded)})"
+            params.extend(excluded)
         with self.transaction():
-            row = self.conn.execute(sql + " ORDER BY available_at, id LIMIT 1", params).fetchone()
+            if max_lease_recoveries is not None:
+                expired = self.conn.execute("SELECT id,kind,payload FROM jobs WHERE status='running' AND lease_until<? "
+                                            "AND lease_recoveries>=?", (now, max_lease_recoveries)).fetchall()
+                for row in expired:
+                    payload = {**json.loads(row["payload"]), "terminal_reason": "lease_recovery_budget"}
+                    self.conn.execute("UPDATE jobs SET status='failed',lease_until=NULL,updated_at=?,payload=?, "
+                                      "last_error='lease recovery budget exhausted' WHERE id=?",
+                                      (now, json.dumps(payload), row["id"]))
+                    if on_lease_exhausted is not None:
+                        on_lease_exhausted(row["kind"], payload)
+            row = self.conn.execute(sql + " ORDER BY CASE WHEN kind='repair_memory' THEN 0 "
+                                    "WHEN kind IN ('update_state','audit_memory') THEN 1 "
+                                    "WHEN kind='associate' AND COALESCE(json_extract(payload,'$.background'),0)=0 THEN 2 "
+                                    "WHEN kind='associate' THEN 4 ELSE 3 END, available_at, id LIMIT 1",
+                                    params).fetchone()
             if not row:
                 return None
             self.conn.execute(
-                "UPDATE jobs SET status = 'running', attempts = attempts + 1, lease_until = ?, updated_at = ? WHERE id = ?",
-                (now + lease_seconds, now, row["id"]),
+                "UPDATE jobs SET lease_recoveries=lease_recoveries+CASE WHEN status='running' THEN 1 ELSE 0 END, "
+                "status = 'running', attempts = attempts + 1, lease_until = ?, "
+                "started_at = ?, duration_seconds = NULL, updated_at = ? WHERE id = ?",
+                (now + max(lease_seconds, 420 if row["kind"] in {"associate", "audit_memory"} else lease_seconds), now, now, row["id"]),
             )
         job = dict(self.conn.execute("SELECT * FROM jobs WHERE id = ?", (row["id"],)).fetchone())
         job["payload"] = json.loads(job["payload"])
@@ -662,24 +698,42 @@ class MemoryRepository:
     def finish_job(self, job_id: int, *, release_dedupe: bool = False) -> None:
         self.conn.execute(
             "UPDATE jobs SET status = 'done', lease_until = NULL, last_error = NULL, "
+            "duration_seconds = CASE WHEN started_at IS NOT NULL THEN MAX(0, ? - started_at) END, "
             "dedupe_key = CASE WHEN ? THEN NULL ELSE dedupe_key END, updated_at = ? WHERE id = ?",
-            (release_dedupe, self.clock(), job_id),
+            (self.clock(), release_dedupe, self.clock(), job_id),
         )
 
-    def fail_job(self, job_id: int, error: str, max_attempts: int) -> str:
+    def fail_job(self, job_id: int, error: str, max_attempts: int, failure=None) -> str:
+        from .failures import failure_summary, transient_delay, validate_failure
+        failure = validate_failure(failure)
         job = self.get_job(job_id)
         if not job:
             return "missing"
         if job["status"] != "running":
             return job["status"]  # 撤回或手动更新取消的任务不能因迟到的失败通知复活。
         now = self.clock()
-        if job["attempts"] >= max_attempts:
+        if failure is not None:
+            error = failure_summary(failure)
+            job["payload"] = {**job["payload"], "last_failure": failure}
+        if failure is not None and failure["category"] == "model_transient":
+            transient = int(job["payload"].get("transient_failures", 0)) + 1
+            payload = {**job["payload"], "transient_failures": transient}
+            self.update_job_payload(job_id, payload)
+            self.conn.execute(
+                "UPDATE jobs SET status='pending',available_at=?,lease_until=NULL,last_error=?,"
+                "duration_seconds=CASE WHEN started_at IS NOT NULL THEN MAX(0,?-started_at) END,updated_at=? WHERE id=?",
+                (now + transient_delay(transient), error, now, now, job_id))
+            return "pending"
+        failures = int(job["payload"].get("generation_failures", 0)) + 1
+        self.update_job_payload(job_id, {**job["payload"], "generation_failures": failures})
+        if failures >= max_attempts:
             status, available_at = "failed", now
         else:
-            status, available_at = "pending", now + 60 * (2 ** max(0, job["attempts"] - 1))
+            status, available_at = "pending", now + 60 * (2 ** min(10, failures - 1))
         self.conn.execute(
-            "UPDATE jobs SET status = ?, available_at = ?, lease_until = NULL, last_error = ?, updated_at = ? WHERE id = ?",
-            (status, available_at, error[:2000], now, job_id),
+            "UPDATE jobs SET status = ?, available_at = ?, lease_until = NULL, last_error = ?, "
+            "duration_seconds = CASE WHEN started_at IS NOT NULL THEN MAX(0, ? - started_at) END, updated_at = ? WHERE id = ?",
+            (status, available_at, error[:2000], now, now, job_id),
         )
         return status
 
