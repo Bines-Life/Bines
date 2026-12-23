@@ -97,7 +97,6 @@ visual/models/object_models/t.py
 DEPENDENCIES.md
 
 node_modules
-dist
 .env
 *.env
 .env.*
