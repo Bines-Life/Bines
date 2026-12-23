@@ -33,6 +33,7 @@ venv/
 .tools/qq-quote-*/
 .tools/qq-turn-wait-*/
 .tools/agent-browser/
+.tools/chatbot-clone/
 singing/singing_venv/
 voiceprints
 /model
@@ -105,6 +106,7 @@ test/
 .workbuddy/
 
 memory_data/
+memory_data.reset-pending/
 tests/
 !thingking/tests/
 # Local config backup may contain credentials
