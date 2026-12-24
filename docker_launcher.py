@@ -326,7 +326,7 @@ IMAGE_SOURCES = {
         ".env.example", "deploy/docker/compose.yaml",
         "chatBot/**/*.py", "chatBot/api/*.json",
         "server/*.py", "server/templates/*", "server/dashboard_static/*",
-        "requirements/launcher.txt", "requirements-chatbot.txt",
+        "requirements/launcher.txt", "requirements/chatbot.txt",
         "thingking/rag_web_static/*",
         "deploy/docker/Dockerfile.launcher",
     ),
@@ -337,7 +337,7 @@ IMAGE_SOURCES = {
         "chatBot/receipts.py", "chatBot/recipients.py", "chatBot/capabilities.py",
         "thingking/rag_web_static/*",
         "requirements/thinking.txt", "requirements/launcher.txt",
-        "requirements-chatbot.txt", "requirements/ml-constraints.txt",
+        "requirements/chatbot.txt", "requirements/ml-constraints.txt",
         "deploy/docker/Dockerfile.thinking",
     ),
 }

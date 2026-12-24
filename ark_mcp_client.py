@@ -95,7 +95,7 @@ async def _call(config: McpConfig, name: str, arguments: dict) -> dict:
         from mcp import ClientSession
         from mcp.client.streamable_http import streamable_http_client
     except ImportError:
-        raise ArkMcpError("MISSING_DEPENDENCY", "请使用 Python 3.11+ 安装 requirements-mcp.txt。") from None
+        raise ArkMcpError("MISSING_DEPENDENCY", "请使用 Python 3.11+ 安装 requirements/mcp.txt。") from None
     # An overall deadline also bounds initialize/cleanup. No automatic replay
     # of writes: even a timeout may occur after a successful database commit.
     try:

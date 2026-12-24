@@ -29,7 +29,6 @@ RUN python /usr/local/bin/bines-install-apt.py --mirror "${APT_MIRROR}" \
 WORKDIR /app
 
 COPY requirements/ /app/requirements/
-COPY requirements-chatbot.txt /app/requirements-chatbot.txt
 
 RUN pip install --no-cache-dir \
     -r requirements/thinking.txt \
