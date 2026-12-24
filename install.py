@@ -44,8 +44,10 @@ IMPORTS = {
     "thinking": ("flask", "zmq", "websocket", "openai", "mcp", "PIL", "numpy",
                  "cv2", "mss", "imagehash", "pytesseract", "chromadb", "langchain_huggingface",
                  "sentence_transformers", "torch", "redis"),
-    "visual": ("cv2", "numpy", "PIL", "zmq", "requests", "insightface", "onnxruntime"),
-    "hearing": ("funasr", "pyaudio", "numpy", "zmq", "librosa", "resemblyzer", "torch", "torchaudio"),
+    "visual": ("cv2", "numpy", "PIL", "zmq", "requests", "insightface", "onnxruntime",
+               "bvr", "sherpa_onnx", "av"),
+    "hearing": ("funasr", "pyaudio", "numpy", "zmq", "librosa", "resemblyzer", "torch", "torchaudio",
+                "onnxruntime", "bvr", "sherpa_onnx", "av"),
     "singing": ("audio_separator.separator", "pedalboard", "pyloudnorm", "soundfile", "imageio_ffmpeg",
                 "torch", "torchaudio", "torchvision", "onnxruntime"),
 }
