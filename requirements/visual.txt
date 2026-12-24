@@ -4,6 +4,7 @@ opencv-python-headless==4.11.0.86
 Pillow>=10,<13
 pyzmq>=25,<28
 requests>=2.32,<3
+bvr @ https://github.com/Bines-Life/BVR/releases/download/v0.7.0/bvr-0.7.0-py3-none-any.whl
 insightface==0.7.3
 albumentations==1.3.1
 onnx>=1.16,<1.19

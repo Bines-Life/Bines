@@ -62,6 +62,23 @@ HEARING_PUNC_MODEL = os.environ.get("HEARING_PUNC_MODEL", "ct-punc")
 HEARING_PUNC_MODEL_REVISION = os.environ.get("HEARING_PUNC_MODEL_REVISION", "v2.0.4")
 HEARING_ASR_DEVICE = os.environ.get("HEARING_ASR_DEVICE", "cuda")
 HEARING_VAD_MODEL = os.environ.get("HEARING_VAD_MODEL", "fsmn-vad")
+# BVR is Bines' local audio analysis package. Hearing and local video analysis
+# share the same model directory and SQLite voiceprint gallery.
+_bvr_models_dir = os.environ.get("BVR_MODELS_DIR", "").strip()
+BVR_MODELS_DIR = _bvr_models_dir
+BVR_GALLERY_PATH = Path(os.environ.get(
+    "BVR_GALLERY_PATH",
+    str(ROOT_DIR / "hearing" / "voiceprints" / "voices.sqlite3"),
+)).expanduser()
+BVR_AUTO_DOWNLOAD = os.environ.get("BVR_AUTO_DOWNLOAD", "false").lower() in {"1", "true", "yes"}
+BVR_NUM_THREADS = int(os.environ.get("BVR_NUM_THREADS", "2"))
+BVR_ASR_LANGUAGE = os.environ.get("BVR_ASR_LANGUAGE", "zh")
+BVR_ENABLE_DENOISER = os.environ.get("BVR_ENABLE_DENOISER", "true").lower() in {"1", "true", "yes"}
+BVR_ENABLE_SEMANTIC_FILTER = os.environ.get("BVR_ENABLE_SEMANTIC_FILTER", "true").lower() in {"1", "true", "yes"}
+# Empty accepts any profile in the BVR gallery; setting an id enables 1:1 voice
+# verification for that speaker. An absent/empty gallery keeps the legacy
+# "voiceprints disabled" behavior.
+HEARING_VOICEPRINT_OWNER = os.environ.get("HEARING_VOICEPRINT_OWNER", "").strip()
 
 # Text, vision and Search/Fetch share one DeepSeek credential. ASR/TTS remain separate.
 DEEPSEEK_BASE_URL = os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
