@@ -29,7 +29,7 @@ MAX_BYTES = 1024 * 1024
 _LOCK = threading.RLock()
 _ASSIGN = re.compile(r"^(\s*(?:export\s+)?)([A-Za-z_][A-Za-z0-9_]*)(\s*=\s*)(.*)$")
 _EXAMPLE = re.compile(r"^\s*(?:#\s*)?([A-Z][A-Z0-9_]+)\s*=\s*(.*)$")
-_PREFIXES = ("BINES_", "DEEPSEEK_", "HEARING_", "SINGING_", "SOVITS_", "GPT_SOVITS_", "ARK_", "MOMENTS_", "VOCU_", "HF_", "RAG_", "VISUAL_", "NAPCAT_", "TOGGLE_STATUS_", "AGENT_BROWSER_")
+_PREFIXES = ("BINES_", "DEEPSEEK_", "HEARING_", "BVR_", "SINGING_", "SOVITS_", "GPT_SOVITS_", "ARK_", "MOMENTS_", "VOCU_", "HF_", "RAG_", "VISUAL_", "NAPCAT_", "TOGGLE_STATUS_", "AGENT_BROWSER_")
 _READONLY = {"BINES_CONFIG_ROOT", "BINES_ENV_FILE", "BINES_DOCKER_MODE", "BINES_ADMIN_LOCAL_PROXY", "BINES_MODE"}
 _SECRET = re.compile(r"(?:API_KEY|TOKEN|PASSWORD|SECRET|CREDENTIAL)(?:_|$)")
 _DOCS = {
@@ -91,7 +91,7 @@ def _group(key):
         return "memory"
     if key.startswith(("ARK_", "MOMENTS_", "TOGGLE_STATUS_")) or key == "BINES_MCP_CONFIG":
         return "integrations"
-    if key.startswith(("HEARING_", "SINGING_", "SOVITS_", "GPT_SOVITS_", "VOCU_", "VISUAL_")) or key == "BINES_TTS_URL":
+    if key.startswith(("HEARING_", "BVR_", "SINGING_", "SOVITS_", "GPT_SOVITS_", "VOCU_", "VISUAL_")) or key == "BINES_TTS_URL":
         return "media"
     return "runtime"
 
