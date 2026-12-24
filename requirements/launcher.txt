@@ -1,5 +1,5 @@
 # Manager + QQ + DeepSeek + MCP, with no camera/audio ML dependencies.
--r ../requirements-chatbot.txt
+-r chatbot.txt
 Flask>=3.0,<4
 pyzmq>=25,<28
 # Host website bridge crops/compresses visible video frames.

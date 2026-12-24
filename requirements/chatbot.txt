@@ -1,4 +1,4 @@
-# Lightweight ChatBot + Thinking, Python >= 3.11; no CUDA / camera / ASR models.
+# Lightweight launcher + ChatBot + Thinking, Python >= 3.11; no CUDA / camera / ASR models.
 websocket-client>=1.8,<2
 openai>=1.50,<3
 requests>=2.32,<3

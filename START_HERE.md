@@ -163,6 +163,7 @@ python bines.py --console
 
 ## 记忆系统与人格
 
+- 提示词、人格、自主意愿与工具记忆的统一说明见 [Prompt 与人格](docs/PROMPTS_AND_PERSONAS.md)。
 - 无论完整模式还是纯 QQ 模式，**RAG Server** 都独占 `thingking/memory_data/memory.db` 和 `index/`（可重建的 Chroma 索引），桌面客户端直接使用 `5560`；QQ 客户端经 ChatBot 网关转发到同一个 RAG Server。Docker 中 ChatBot 显式使用 `BINES_MEMORY_BACKEND=remote`，即使 Memory Server 仍在加载模型也不会回退到内置检索，避免两个进程同时写同一个库；启动最多等待 `BINES_MEMORY_READY_TIMEOUT`（默认 300 秒）。`--host --profile chatbot` 且本机没有 RAG Server 时才使用内置词面检索。
 - QQ 原始消息、事件队列和发送回执保存在独立的 `gateway.db`，提交成功后同步到记忆库。Docker 中该数据库位于独立命名卷 `bines-gateway`（`BINES_GATEWAY_DIR=/app/gateway_data`），避免多个容器在 macOS bind mount 上并发访问 SQLite 导致 Bus error；宿主机模式仍默认放在 `thingking/memory_data`。启动时自动识别旧 NapCat `memory.db` 的表结构并迁移到 `gateway.db`，不会覆盖新版库；同步可恢复且去重。
 - 自主意图状态（冷却、权重、兴趣、待执行意图、活动进度、桌面交接和主人暂停控制）在 Docker 模式使用 Redis，数据保存在独立的 `bines-autonomy` 卷，启用 AOF 与逐次同步。启动器自动生成私有凭据并迁移旧 `proactive_sessions` 和 JSON 文件；旧资料保留但不再写入。QQ 事件与回执继续使用 `gateway.db` 的事务。Redis 不可用时暂停自主调度，恢复后重新加载；不会静默切换后端或重放不确定操作。

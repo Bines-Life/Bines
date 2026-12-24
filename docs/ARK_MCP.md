@@ -7,7 +7,7 @@
 arkserver 的 `.env` 或部署环境先设置 `BINES_UID=<已有Bines账号UID>`。只使用该账号，保留其历史动态和评论。部署后端与 Ark 前端，在 `/bines` 登录管理员，签发最小权限凭证；其他用户只能看公开资料，网页没有账号搜索、创建或更换功能。
 
 ```sh
-python -m pip install -r requirements-mcp.txt
+python -m pip install -r requirements/mcp.txt
 ```
 
 需要 Python 3.11+。MCP 使用官方 SDK 2.3.0；没有修改原有 UTF-16 `thingking/requirements.txt`。在启动 Bines 的环境设置以下变量，或写入本地、不入库的 `config.py`：
