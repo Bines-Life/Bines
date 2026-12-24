@@ -66,7 +66,16 @@ python install.py --profile chatbot --check
 
 统一使用 `install.py`；macOS 和 Windows 双击入口也调用它。清单集中在 `requirements/`，环境路径集中在 `runtime_environments.py`，安装器和启动器共同使用。旧 UTF-16 requirements/venv 快照保留备查，不作为新安装源。Memory Server 由 thinking 环境安装 Chroma、LangChain HuggingFace 和嵌入模型依赖；完整模式与纯 QQ 模式都会启动它并提供向量 RAG，纯 QQ 只额外安装 launcher，同时支持新版人格、摘要、长期事实和日记。旧未启用的手势识别、物体检测和 Selenium 浏览器实现不在默认安装范围内。
 
-Hearing 与本地视频分析共用固定版本 `bvr` Python 包。安装器只安装包，不随仓库分发模型；首次使用前运行 `bvr models download`（只做实时转写可用 `bvr models download --asr-only`，声纹与多轨分析需对应模型）。模型目录和声纹库可通过 `BVR_MODELS_DIR`、`BVR_GALLERY_PATH` 配置，运行时默认不联网补下载。
+Hearing 与本地视频分析共用固定版本 `bvr` Python 包。安装器只安装包，不随仓库分发模型，首次使用前用对应环境的解释器准备：
+
+```bash
+# Hearing 流式识别、声纹注册与声纹识别
+hearing/envs/runtime_venv/bin/python -m bvr models download --voiceprint-only
+# 本地视频多轨分解与转写（模型缓存由两个环境共用）
+visual/envs/runtime_venv/bin/python -m bvr models download
+```
+
+只做实时转写可用 `--asr-only`；Windows 将上面的解释器路径换成对应虚拟环境的 `Scripts\python.exe`。`BVR_MODELS_DIR` 可指定共享模型目录，`BVR_GALLERY_PATH` 指定 SQLite 声纹库，运行时 `BVR_AUTO_DOWNLOAD` 默认关闭，不会在录音或视频分析中静默补下载。旧 `hearing/voiceprints/*.pkl` 不是 BVR 声纹库，需要重新注册。
 
 Windows 上 pip/uv 默认把数 GB 缓存写到 `%LOCALAPPDATA%` 和 `%TEMP%`。安装器现在默认把 pip 缓存、uv 缓存、构建临时文件和 HuggingFace 模型都放在项目目录 `.tools/cache`，也可用 `--cache-dir` 或环境变量 `BINES_CACHE_DIR` 指到其他盘。之前版本留下的 `%LOCALAPPDATA%\pip\Cache`、`%LOCALAPPDATA%\uv\cache` 和 `%TEMP%\bines-install-*` 可以手动删除。Docker Desktop 本身由 winget 安装到 `C:\Program Files\Docker`，镜像与 WSL 虚拟磁盘也默认在 C 盘；不想占用 C 盘时可用 `--skip-docker`，改用已有 Docker 或外部 NapCat。
 

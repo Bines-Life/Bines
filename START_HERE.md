@@ -188,8 +188,8 @@ python bines.py --console
 
 - `.venv`：管理器、ChatBot、QQ Thinking、Memory Worker（纯 QQ 安装只创建这一组）
 - `server/server_venv`：ZMQ Bus、Classification、Display、Speaking
-- `visual/envs/runtime_venv`：Visual
-- `hearing/envs/runtime_venv`：Hearing
+- `visual/envs/runtime_venv`：Visual、本地视频 BVR 音画分析
+- `hearing/envs/runtime_venv`：Hearing、BVR 流式识别与声纹
 - `thingking/thinking_venv`：RAG Server、按需 RAG Web、Bored Detector、桌面 Thinking、实时屏幕
 - `singing/singing_venv`：唱歌分离与混音；so-vits-svc 换声仍使用整合包环境
 
@@ -217,7 +217,7 @@ GPT-SoVITS 是外部服务；NapCat 由 `napcat.py` 管理 Docker 生命周期�
 ## 模型与配置
 
 - 文本对话、总结、记忆维护、无聊检测和音乐相关文本任务共用 `DEEPSEEK_API_KEY`、`DEEPSEEK_BASE_URL`、`DEEPSEEK_MODEL`。`deepseek-flash` 默认会先推理再回答，项目通过 `DEEPSEEK_THINKING`（默认 `disabled`）统一关闭，避免短回复类调用被推理耗尽 token 而返回空内容。
-- QQ 图片、屏幕、相册、摄像头场景和视频帧统一使用 DeepSeek 视觉模型，默认 `DEEPSEEK_VISION_MODEL=deepseek-flash`，与文本共用 `DEEPSEEK_API_KEY`。Visual 人脸身份识别仍使用 `VISUAL_FACE_MODEL`（默认 `buffalo_l`）；ASR/TTS 保持原方案。
+- QQ 图片、屏幕、相册、摄像头场景和视频帧统一使用 DeepSeek 视觉模型，默认 `DEEPSEEK_VISION_MODEL=deepseek-flash`，与文本共用 `DEEPSEEK_API_KEY`。Visual 人脸身份识别仍使用 `VISUAL_FACE_MODEL`（默认 `buffalo_l`）；Hearing ASR/声纹与本地视频音轨分析使用固定版本 BVR Python 包，TTS 保持原方案。实时屏幕、浏览器、摄像头和 QQ 视频仍不分析声音，本地视频文件见 [See Now](docs/SEE_NOW.md)。
 - `browser_search` 调用 DeepSeek Search API，`web_fetch` 调用 Fetch API，返回来源 URL、标题、日期/摘要或 Markdown 正文。桌面与纯 ChatBot 均可调用，无需 Selenium 或启动 Chrome。旧浏览器实现保留为未注册的兼容参考，失败时不自动回退。
 - 技能说明放在 `skills/**/SKILL.md`，Python 动作由 Thinking 的 `SkillRunner` 调度；管理页“本地技能”可启停动作。
 - 在项目根目录 `.env` 配置凭据、模型、QQ 身份和连接信息，模板见 `.env.example`。`config.py` 仅保留默认值加载逻辑。QQ、桌面、NapCat 部署、记忆和 MCP 入口均自动加载 `.env`，不受启动时工作目录影响。
